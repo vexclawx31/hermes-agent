@@ -10,6 +10,7 @@ import re
 import shlex
 import threading
 import unicodedata
+from typing import Optional
 from urllib.parse import unquote_plus
 
 # Shared with agent/file_safety's read-block list so the two defenses can't
@@ -1954,7 +1955,7 @@ class ProviderEgressRedactionError(RuntimeError):
 #
 # The boundary, exactly: the DATA field of an image part in a provider message's content is
 # opaque media and is not read by the secret patterns, when it is strict base64 that a full image
-# decode accepts. That is an integrity check, not a content promise: image bytes can still carry
+# decode accepts (no decoder installed: no exemption). That is an integrity check, not a content promise: image bytes can still carry
 # anything a picture can (pixels, metadata, bytes after the image end), and nothing here inspects
 # that. Everything else keeps the normal redaction: every other field of the part, any data that
 # does not decode as a raster image (text, SVG, HTML, empty, damaged, truncated), image data in an
@@ -1971,9 +1972,9 @@ _IMAGE_VERDICTS: dict = {}
 _IMAGE_VERDICT_LOCK = threading.Lock()
 
 
-def _decodes_as_raster_image(raw: bytes) -> bool:
-    """Full decode of *raw* as a raster image. Without Pillow: the magic-byte sniff only (the same
-    fallback the vision tools use); then a truncated image with an intact header still passes."""
+def _decodes_as_raster_image(raw: bytes) -> Optional[bool]:
+    """Full decode of *raw* as a raster image: True or False. None when no decoder is installed
+    (Pillow missing) and the signature looks like an image: unverified, which is never a yes."""
     from agent.image_routing import _sniff_mime_from_bytes
 
     mime = _sniff_mime_from_bytes(raw)
@@ -1982,7 +1983,7 @@ def _decodes_as_raster_image(raw: bytes) -> bool:
     try:
         from PIL import Image
     except ImportError:
-        return True
+        return None
     from io import BytesIO
 
     try:
@@ -1993,25 +1994,27 @@ def _decodes_as_raster_image(raw: bytes) -> bool:
         return False
 
 
-def is_raster_image_base64(data) -> bool:
-    """True when *data* is strict base64 (no whitespace, no foreign characters) that fully decodes
-    as a raster image. Cached by content hash."""
-    if not isinstance(data, str) or not data or len(data) > (_IMAGE_VALIDATE_MAX_BYTES * 4) // 3 + 4:
+def raster_image_verdict(data) -> Optional[bool]:
+    """Whether *data* is strict base64 (no whitespace, no foreign characters) that fully decodes as
+    a raster image: True, False, or None when that cannot be verified (too large to validate, or no
+    image decoder installed). Cached by content hash."""
+    if not isinstance(data, str) or not data:
         return False
+    if len(data) > (_IMAGE_VALIDATE_MAX_BYTES * 4) // 3 + 4:
+        return None
     import hashlib
 
     key = hashlib.sha256(data.encode("utf-8", "surrogatepass")).digest()
     with _IMAGE_VERDICT_LOCK:
-        cached = _IMAGE_VERDICTS.get(key)
-    if cached is not None:
-        return cached
+        if key in _IMAGE_VERDICTS:
+            return _IMAGE_VERDICTS[key]
     import base64
     import binascii
 
     try:
         raw = base64.b64decode(data, validate=True)
     except (binascii.Error, ValueError):
-        verdict = False
+        verdict: Optional[bool] = False
     else:
         verdict = _decodes_as_raster_image(raw)
     with _IMAGE_VERDICT_LOCK:
@@ -2021,12 +2024,23 @@ def is_raster_image_base64(data) -> bool:
     return verdict
 
 
-def is_raster_image_data_url(value) -> bool:
-    """True for ``data:image/<type>;base64,<strict base64 of a decodable raster image>`` and nothing else."""
+def is_raster_image_base64(data) -> bool:
+    """True only when :func:`raster_image_verdict` verified the image. Unverified is not exempt:
+    the exemption fails closed when the decoder is missing."""
+    return raster_image_verdict(data) is True
+
+
+def raster_image_data_url_verdict(value) -> Optional[bool]:
+    """:func:`raster_image_verdict` for a ``data:image/<type>;base64,`` URL; anything else is False."""
     if not isinstance(value, str):
         return False
     prefix = _IMAGE_DATA_URL_PREFIX_RE.match(value)
-    return prefix is not None and is_raster_image_base64(value[prefix.end():])
+    return False if prefix is None else raster_image_verdict(value[prefix.end():])
+
+
+def is_raster_image_data_url(value) -> bool:
+    """True for ``data:image/<type>;base64,<strict base64 of a verified raster image>`` and nothing else."""
+    return raster_image_data_url_verdict(value) is True
 
 
 def _same_or(new: dict, old: dict) -> dict:

@@ -109,6 +109,25 @@ def test_data_too_large_to_validate_is_left_for_the_size_limits(monkeypatch):
     assert replace_undecodable_images(messages) == 0
 
 
+def test_without_an_image_decoder_only_definitely_bad_data_becomes_a_note(monkeypatch):
+    """With Pillow missing an image-looking payload cannot be verified either way: it is left in
+    place (and is not exempt from redaction). Data that is certainly not an image still goes."""
+    import sys
+
+    monkeypatch.setitem(sys.modules, "PIL", None)
+    monkeypatch.setattr(redact, "_IMAGE_VERDICTS", {})
+    messages = [{"role": "user", "content": [
+        {"type": "image_url", "image_url": {"url": PNG}},
+        {"type": "image_url", "image_url": {"url": BAD_URLS["header_only"]}},
+        {"type": "image_url", "image_url": {"url": BAD_URLS["html_saved_as_jpeg"]}},
+        {"type": "image_url", "image_url": {"url": BAD_URLS["damaged_base64"]}}]}]
+
+    assert replace_undecodable_images(messages) == 1
+
+    kinds = [part["type"] for part in messages[0]["content"]]
+    assert kinds == ["image_url", "image_url", "text", "text"]
+
+
 def test_the_provider_wording_for_undecodable_base64_is_a_corrupt_image_rejection():
     body = "input_image image_url must be valid base64"
     assert _looks_like_corrupt_image_rejection(body)

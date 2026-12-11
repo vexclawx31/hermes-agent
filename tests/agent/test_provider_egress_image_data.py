@@ -244,6 +244,25 @@ def test_verdicts_are_cached_by_content_and_the_cache_is_bounded(monkeypatch):
     assert len(redact._IMAGE_VERDICTS) == 4
 
 
+def test_without_an_image_decoder_nothing_is_exempt(monkeypatch, url):
+    """Fail closed (Vex review, PR #79 round 2): with Pillow missing, a signature alone is never a
+    yes, so neither a real image nor a signature followed by something else passes unread."""
+    import sys
+
+    monkeypatch.setitem(sys.modules, "PIL", None)  # ``from PIL import Image`` now raises ImportError
+    monkeypatch.setattr(redact, "_IMAGE_VERDICTS", {})
+    fake = _header_only_fake()
+
+    assert redact.raster_image_verdict(fake.split(",", 1)[1]) is None
+    assert redact.raster_image_verdict(url.split(",", 1)[1]) is None
+    assert redact.is_raster_image_data_url(fake) is False
+    assert redact.is_raster_image_data_url(url) is False
+    for candidate in (fake, url):
+        part = {"type": "image_url", "image_url": {"url": candidate}}
+        result = redact.redact_provider_payload([{"role": "user", "content": [part]}])
+        assert result[0]["content"][0]["image_url"]["url"] == redact.redact_sensitive_text(candidate, force=True)
+
+
 def test_data_too_large_to_validate_is_not_exempt(monkeypatch):
     monkeypatch.setattr(redact, "_IMAGE_VALIDATE_MAX_BYTES", 16)
     assert redact.is_raster_image_base64(_b64_image("PNG")) is False
