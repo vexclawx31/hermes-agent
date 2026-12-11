@@ -36,6 +36,9 @@ from agent.turn_context import (
 )
 from hermes_state import SessionDB
 
+# A real 1x1 PNG (decodes fully), for turns whose image must reach the wire.
+_TINY_PNG_B64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+
 
 # ---------------------------------------------------------------------------
 # compose_user_api_content — the single source of the injection composition
@@ -586,8 +589,8 @@ class TestWireInvariant:
         the same view — same contract as the string sidecar path."""
         make_agent, handler, db, sid = wire_env
         from run_agent import AIAgent
-        # Real PNG magic bytes: the send path swaps undecodable inline image data for a note.
-        image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}}
+        # A real 1x1 PNG: the send path swaps undecodable inline image data for a note.
+        image = {"type": "image_url", "image_url": {"url": "data:image/png;base64," + _TINY_PNG_B64}}
         turn = [{"type": "text", "text": "what is this"}, image]
 
         agent1 = make_agent()
@@ -614,7 +617,7 @@ class TestWireInvariant:
 
         make_agent, handler, db, sid = wire_env
         from run_agent import AIAgent
-        good = {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}}
+        good = {"type": "image_url", "image_url": {"url": "data:image/png;base64," + _TINY_PNG_B64}}
         damaged = {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,/9j/4AAQ***SkZJRg=="}}
         turn = [{"type": "text", "text": "compare these"}, good, damaged]
 
@@ -625,6 +628,11 @@ class TestWireInvariant:
         sent = _user_messages(_chat_requests(handler)[0])[0]["content"]
         assert sent[1] == good
         assert sent[2] == {"type": "text", "text": _UNDECODABLE_IMAGE_NOTE}
+        # Only the request copy changed: the caller's turn and the stored row keep the original part.
+        assert turn[2] == damaged
+        stored = db.get_messages_as_conversation(sid)[0]["content"]
+        assert str(stored).count("[screenshot]") == 2  # both images are still recorded as sent by the user
+        assert _UNDECODABLE_IMAGE_NOTE not in str(stored)
 
 
 # ---------------------------------------------------------------------------

@@ -207,9 +207,11 @@ class TestHTTP413Compression:
 
         image_part = {
             "type": "image_url",
-            # Real PNG magic bytes plus padding: the send path swaps undecodable inline
-            # image data for a note, and this test needs the image to reach the wire.
-            "image_url": {"url": "data:image/png;base64,iVBORw0KGgo" + ("A" * 2000) + "="},
+            # A real 1x1 PNG: the send path swaps undecodable inline image data for a
+            # note, and this test needs the image to reach the wire.
+            "image_url": {"url": (
+                "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+            )},
         }
         prefill = [
             {"role": "user", "content": "please inspect this page"},

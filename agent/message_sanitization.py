@@ -453,19 +453,22 @@ _UNDECODABLE_IMAGE_NOTE = (
 
 
 def _inline_image_data_is_bad(part: dict) -> bool:
-    """True when an image part carries inline data that is not a decodable raster image.
+    """True when an image part carries inline data that does not fully decode as a raster image.
 
     Remote references (``https://``, file ids) are not inline data and are never judged here."""
-    from agent.redact import is_raster_image_base64, is_raster_image_data_url
+    from agent.redact import _IMAGE_VALIDATE_MAX_BYTES, is_raster_image_base64, is_raster_image_data_url
 
+    # Data too large to validate is not judged here (the size limits own that case).
+    too_large = (_IMAGE_VALIDATE_MAX_BYTES * 4) // 3 + 4
     url = part.get("image_url")
     if isinstance(url, dict):
         url = url.get("url")
     if isinstance(url, str) and url[:5].lower() == "data:":
-        return not is_raster_image_data_url(url)
+        return len(url) <= too_large and not is_raster_image_data_url(url)
     source = part.get("source")
     if isinstance(source, dict) and source.get("type") == "base64":
-        return not is_raster_image_base64(source.get("data"))
+        data = source.get("data")
+        return not (isinstance(data, str) and len(data) > too_large) and not is_raster_image_base64(data)
     if "image_url" in part and not (isinstance(url, str) and url.strip()):
         return True
     return False

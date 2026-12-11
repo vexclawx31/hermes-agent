@@ -1,18 +1,31 @@
 """Send-path guard: one undecodable inline image must not fail the whole request."""
 
 import base64
+from io import BytesIO
 
 import pytest
+from PIL import Image
 
+from agent import redact
 from agent.message_sanitization import (
     _UNDECODABLE_IMAGE_NOTE, _looks_like_corrupt_image_rejection, _looks_like_image_content_rejection,
     replace_undecodable_images,
 )
 
-PNG = "data:image/png;base64," + base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00" * 64).decode("ascii")
+
+def _real_png() -> bytes:
+    out = BytesIO()
+    Image.new("RGB", (16, 16), (200, 100, 50)).save(out, format="PNG")
+    return out.getvalue()
+
+
+PNG = "data:image/png;base64," + base64.b64encode(_real_png()).decode("ascii")
 _GOOD_B64 = PNG.split(",", 1)[1]
 
 BAD_URLS = {
+    # a real image signature followed by something else, and a real image cut short (Vex review, PR #79)
+    "header_only": "data:image/png;base64," + base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"not an image").decode("ascii"),
+    "truncated": "data:image/png;base64," + base64.b64encode(_real_png()[:len(_real_png()) // 2]).decode("ascii"),
     "html_saved_as_jpeg": "data:image/jpeg;base64," + base64.b64encode(b"<!DOCTYPE html><html>404</html>").decode("ascii"),
     "svg": "data:image/svg+xml;base64," + base64.b64encode(b"<svg xmlns='http://www.w3.org/2000/svg'/>").decode("ascii"),
     "empty_data": "data:image/png;base64,",
@@ -85,6 +98,15 @@ def test_valid_images_remote_urls_and_plain_text_are_left_alone():
     assert replace_undecodable_images(messages) == 0
     assert all(m["content"] is b for m, b in zip(messages, before))
     assert replace_undecodable_images(None) == 0
+
+
+def test_data_too_large_to_validate_is_left_for_the_size_limits(monkeypatch):
+    monkeypatch.setattr(redact, "_IMAGE_VALIDATE_MAX_BYTES", 16)
+    messages = [{"role": "user", "content": [
+        {"type": "image_url", "image_url": {"url": PNG}},
+        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": _GOOD_B64}}]}]
+
+    assert replace_undecodable_images(messages) == 0
 
 
 def test_the_provider_wording_for_undecodable_base64_is_a_corrupt_image_rejection():
