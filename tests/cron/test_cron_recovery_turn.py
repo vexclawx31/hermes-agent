@@ -160,27 +160,52 @@ def compose(monkeypatch):
     monkeypatch.setattr(s, "_upsert_incident_for_failure", lambda *_a, **_kw: (False, None))
     monkeypatch.setattr(s, "_failure_streak_nudge", lambda job: "")
 
-    def _compose(job, error):
-        return s._compose_run_delivery(job, success=False, error=error, final_response="", output_file=None)[0]
+    def _compose(job, error, cfg=ON, agent_declared=False):
+        monkeypatch.setattr(s, "load_config", lambda: cfg)
+        return s._compose_run_delivery(job, success=False, error=error, final_response="", output_file=None,
+                                       agent_declared=agent_declared)[0]
 
     return _compose
+
+
+BANNED_IN_A_HOUSEHOLD_CHANNEL = ("hermes cron", "j1", "Error code", "base64", "RuntimeError", "`")
 
 
 def test_with_recovery_on_the_jobs_lane_gets_no_commands_and_the_operator_notice_goes_to_the_log(compose, caplog):
     caplog.set_level(logging.WARNING)
     job = {"id": "j1", "name": "cooking plan", recovery.FLAG: {"tried": True, "technical_notice": "log"}}
     text = compose(job, f"RuntimeError: {IMAGE_ERROR}")
-    assert text.startswith("⚠️ 'cooking plan' did not run: ")
-    for banned in ("hermes cron", "j1", "Error code", "base64", "RuntimeError"):
+    assert text.startswith("⚠️ 'cooking plan' did not run: the model service could not read an image. I tried "
+                           "once more with a workaround and that failed too.")
+    for banned in BANNED_IN_A_HOUSEHOLD_CHANNEL:
         assert banned not in text, banned
     assert "hermes cron runs j1" in job["_recovery_technical_notice"]
     assert any("operator notice" in r.getMessage() and "hermes cron runs j1" in r.getMessage()
                for r in caplog.records)
 
 
+def test_failures_that_never_reached_a_retry_are_plain_too(compose):
+    """A blocked setup, a failure the agent declared itself, a failure outside the agent run: with recovery on,
+    none of them puts a command in the job's lane."""
+    blocked = compose({"id": "j1", "name": "cooking plan"},
+                      f"{s.BLOCKED_CONFIG_MARKER} model 'x' has no credentials")
+    assert blocked == ("⚠️ 'cooking plan' did not run: its setup needs attention before it can run. I did not "
+                       "retry. Nothing was posted. Please take a look when you can; the details are in the run "
+                       "log.")
+    declared = compose({"id": "j1", "name": "cooking plan"}, "the recipe site was down", agent_declared=True)
+    assert declared.startswith("⚠️ 'cooking plan' did not run: I could not complete it. I did not retry.")
+    sign_in = compose({"id": "j1", "name": "cooking plan", recovery.FLAG: {"tried": False}},
+                      f"RuntimeError: {AUTH_ERROR}")
+    assert "I did not retry, because trying again cannot fix this." in sign_in and "sign" in sign_in
+    for text in (blocked, declared, sign_in):
+        for banned in BANNED_IN_A_HOUSEHOLD_CHANNEL:
+            assert banned not in text, banned
+
+
 def test_without_recovery_the_failure_notice_is_unchanged(compose):
-    text = compose({"id": "j1", "name": "cooking plan"}, f"RuntimeError: {IMAGE_ERROR}")
-    assert "hermes cron runs j1" in text
+    job = {"id": "j1", "name": "cooking plan"}
+    text = compose(job, f"RuntimeError: {IMAGE_ERROR}", cfg={})
+    assert "hermes cron runs j1" in text and job == {"id": "j1", "name": "cooking plan"}
 
 
 class _Fence:

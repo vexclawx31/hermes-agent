@@ -15,8 +15,8 @@ toolset (``messaging`` is never available to a cron agent), so the turn cannot e
 the job's own delivery. A failure a retry cannot fix (sign-in, billing, a blocked or missing model, a policy
 block, a stopped run, the unreachable-model and quota-hold cases that have their own handling) gets no turn.
 
-With recovery enabled the message that reaches the job's failure lane is plain language
-(:func:`plain_notice`): what failed, what was tried, what is needed. The operator notice with its
+With recovery enabled every failure message that reaches the job's failure lane is plain language
+(:func:`plain_notice`; a blocked setup and an agent-declared failure included): what failed, what was tried, what is needed. The operator notice with its
 ``hermes cron ...`` commands goes to the log, or to ``technical_notice`` when that names a target.
 """
 
@@ -162,15 +162,17 @@ def success_note(final_response: str) -> str:
     return f"{final_response.rstrip()}\n\n(The first attempt failed; this is from one automatic retry.)"
 
 
-def plain_notice(job_name: str, error_text: str, *, tried: bool) -> str:
+def plain_notice(job_name: str, error_text: str, *, tried: bool, cause: Optional[str] = None) -> str:
     """The failure message for the job's own lane: what failed, what was tried, what is needed. Plain
-    language only: no commands, ids, paths or raw error text."""
-    why = reason(error_text)
+    language only: no commands, ids, paths or raw error text. *cause*: the caller's own plain cause (a
+    blocked setup, a failure the agent declared itself), instead of the classifier's."""
+    why = "" if cause else reason(error_text)
     if why in ("format_error", "unknown") and "image" in str(error_text or "").lower():
         why = "image_corrupt"  # a rejected image arrives here as a plain 400 (the 2026-12-11 failure)
-    cause = _NEEDS_OWNER.get(why) or _PLAIN_CAUSE.get(why) or "it hit an error I could not work around"
+    cause = cause or _NEEDS_OWNER.get(why) or _PLAIN_CAUSE.get(why) or "it hit an error I could not work around"
     did = ("I tried once more with a workaround and that failed too." if tried
-           else "I did not retry, because trying again cannot fix this.")
+           else "I did not retry, because trying again cannot fix this." if why in _NEEDS_OWNER
+           else "I did not retry.")
     need = _WHAT_IS_NEEDED.get(why, "Please take a look when you can; the details are in the run log.")
     return f"⚠️ '{job_name}' did not run: {cause}. {did} Nothing was posted. {need}"
 

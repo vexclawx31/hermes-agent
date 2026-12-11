@@ -2956,16 +2956,37 @@ def _compose_run_delivery(
                 # The one alert on entering a provider-window hold says so (#89376).
                 + hold_notice(job, job.get("_quota_hold_seconds"))
             )
-            from cron import recovery
-            _recovery = recovery.flagged(job)
-            if _recovery is not None:
-                # cron.recovery is on: the job's lane gets plain language; the operator notice (with its
-                # CLI commands) goes to the log, or to cron.recovery.technical_notice.
-                job["_recovery_technical_notice"] = deliver_content
-                logger.warning("Job '%s' operator notice: %s", job["id"], deliver_content)
-                deliver_content = recovery.plain_notice(
-                    job.get("name") or job["id"], err, tried=bool(_recovery.get("tried")))
+    if not success and deliver_content.strip():
+        deliver_content = _plain_failure_delivery(
+            job, deliver_content, err, blocked_config=blocked_config, agent_declared=agent_declared)
     return deliver_content, blocked_config, blocked_config_silent, incident_acked, failure_incident_id
+
+
+def _plain_failure_delivery(job: dict, technical: str, err: str, *, blocked_config: bool,
+                            agent_declared: bool) -> str:
+    """With ``cron.recovery`` on for this profile, the failure text for the job's own lane is plain
+    language (cron/recovery.py): no commands, ids or raw errors. The operator notice (*technical*, with its
+    ``hermes cron ...`` commands) goes to the log here and, when ``cron.recovery.technical_notice`` names a
+    target, there (:func:`_send_recovery_technical_notice`). Off, or on any error: *technical* unchanged."""
+    try:
+        from cron import recovery
+        rs = recovery.settings(load_config())
+        if not rs.enabled:
+            return technical
+        flagged = recovery.flagged(job) or {}
+        job[recovery.FLAG] = {"tried": bool(flagged.get("tried")), "technical_notice": rs.technical_notice}
+        job["_recovery_technical_notice"] = technical
+        logger.warning("Job '%s' operator notice: %s", job["id"], technical)
+        cause = None
+        if blocked_config:
+            cause = "its setup needs attention before it can run"
+        elif agent_declared:
+            cause = "I could not complete it"
+        return recovery.plain_notice(job.get("name") or job["id"], err, tried=bool(flagged.get("tried")),
+                                     cause=cause)
+    except Exception:
+        logger.debug("Job '%s': plain failure notice unavailable", job.get("id"), exc_info=True)
+        return technical
 
 
 class _FireClaimLostDuringSideEffect(Exception):
@@ -3195,8 +3216,11 @@ def _deliver_crash_failure(
         delivery_error = _deliver_result(
             job,
             # Same text as the normal failure delivery: this run also counts toward
-            # failure_streak, so the nudge must leave through here too.
-            _summarize_cron_failure_for_delivery(job, err_text) + _failure_streak_nudge(job),
+            # failure_streak, so the nudge must leave through here too. Plain language for the
+            # job's lane when cron.recovery is on (the operator notice is logged there).
+            _plain_failure_delivery(
+                job, _summarize_cron_failure_for_delivery(job, err_text) + _failure_streak_nudge(job),
+                str(err_text or ""), blocked_config=False, agent_declared=False),
             adapters=adapters,
             loop=loop,
             for_failure=True,
@@ -3209,6 +3233,8 @@ def _deliver_crash_failure(
         and normalized_deliver == "origin"
         and not _resolve_delivery_targets(job, for_failure=True)
     )
+    for _flag in ("_recovery", "_recovery_technical_notice"):  # run flags never outlive the fire
+        job.pop(_flag, None)
     delivery_outcome = _classify_delivery_outcome(
         delivery_error=delivery_error, should_deliver=True, unresolved_origin=unresolved_origin,
         normalized_deliver=normalized_deliver, incident_acked=False, success=False,
