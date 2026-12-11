@@ -2532,10 +2532,21 @@ def run_job(
             session_db=_session_db)
         _audit = _FireAudit(job, job_id, model)
 
-        result = _run_agent_with_watchdog(
-            agent, prompt, job, job_id, job_name, scope.task_id, cancel_event,
-            worker_state=_worker_state)
-        final_response = _final_response_from_result(result, job_id, job_name, AIAgent)
+        try:
+            result = _run_agent_with_watchdog(
+                agent, prompt, job, job_id, job_name, scope.task_id, cancel_event,
+                worker_state=_worker_state)
+            final_response = _final_response_from_result(result, job_id, job_name, AIAgent)
+        except Exception as first_error:
+            # One bounded recovery turn (cron/recovery.py; ``cron.recovery.enabled``), else the failure as is.
+            recovered = _recovery_turn(
+                first_error, agent, AIAgent, job, job_id, job_name, _cfg, setup, scope, prompt,
+                _cron_session_id, _session_db, cancel_event, _worker_state)
+            if recovered is None:
+                raise
+            agent, result, final_response = recovered  # the retry agent: the run's finally releases it
+            if result is None:
+                raise
         if (setup.fallback_notice and final_response.strip() and not _is_cron_silence_response(final_response)
                 and _cron_failure_marker_error(final_response) is None):
             # Pre-agent provider switch (#74349) rides with the delivered report; silence and the
@@ -2592,6 +2603,67 @@ def run_job(
         from cron.scheduler_session_cleanup import finish_cron_run
         finish_cron_run(job, job_name, _cron_session_id, owner_execution, scope, _session_db,
                         agent, _worker_state.get("future"), defer_agent_teardown)
+
+
+def _recovery_turn(
+    first_error: Exception, agent, AIAgent, job: dict, job_id: str, job_name: str, cfg: dict,
+    setup: _CronAgentSetup, scope, prompt: str, session_id: str, session_db, cancel_event,
+    worker_state: dict,
+):
+    """After a failed agent run: one more attempt on a FRESH agent with the error in front of it, capped in
+    wall time and turns and without the ``cronjob`` toolset (cron/recovery.py). Returns ``(agent, result,
+    final_response)`` when it produced an answer; ``(agent, None, "")`` when the retry failed too, and None
+    when no retry was made: in both the caller re-raises the FIRST error, so the failure is reported and
+    classified as what really went wrong. With recovery enabled, a failure is flagged on *job* either way
+    so its notice is the plain one."""
+    from cron import recovery
+    from dataclasses import replace
+
+    rs = recovery.settings(cfg)
+    if not rs.enabled:
+        return None
+    error_text = f"{type(first_error).__name__}: {first_error!s}"
+    stopped = cancel_event is not None and cancel_event.is_set()
+    unreachable = quota_hold = False
+    try:
+        from cron.quota_hold import hold_seconds_from_failure
+        from cron.unreachable_retry import is_model_unreachable_failure
+        unreachable = bool(is_model_unreachable_failure(first_error, agent))
+        quota_hold = bool(hold_seconds_from_failure(first_error))
+    except Exception:  # classification must never mask the real failure
+        logger.debug("Job '%s': recovery classification failed", job_id)
+    if not recovery.recoverable(error_text, stopped=stopped, unreachable=unreachable, quota_hold=quota_hold):
+        recovery.flag(job, tried=False, cfg_settings=rs)
+        logger.info("Job '%s': no recovery turn (reason=%s stopped=%s unreachable=%s quota_hold=%s)",
+                    job_id, recovery.reason(error_text), stopped, unreachable, quota_hold)
+        return None
+    recovery.flag(job, tried=True, cfg_settings=rs)
+    logger.warning("Job '%s': first attempt failed (%s); one recovery turn (max %ss, %s turns)",
+                   job_id, error_text[:300], int(rs.max_seconds), rs.max_turns)
+    # The failed agent is done: release it before building the next one (the run's finally only knows one).
+    _teardown_cron_agent(agent, job_id)
+    limit = setup.max_iterations
+    turns = min(limit, rs.max_turns) if isinstance(limit, int) and limit > 0 else rs.max_turns
+    # Never the cronjob toolset in a recovery turn, whatever cron.allow_agent_scheduling says.
+    recovery_cfg = dict(cfg, cron=dict(cfg.get("cron") or {}, allow_agent_scheduling=False))
+    retry_agent = _construct_cron_agent(
+        AIAgent, job, recovery_cfg, replace(setup, max_iterations=turns), workdir=scope.workdir,
+        session_id=session_id, session_db=session_db)
+    try:
+        result = _run_agent_with_watchdog(
+            retry_agent, recovery.prompt(prompt, error_text), job, job_id, job_name, scope.task_id,
+            recovery.Deadline(cancel_event, rs.max_seconds), worker_state=worker_state)
+        final_response = _final_response_from_result(result, job_id, job_name, AIAgent)
+    except Exception as second_error:
+        logger.warning("Job '%s': recovery turn failed too (%s: %s)", job_id, type(second_error).__name__,
+                       str(second_error)[:300])
+        return retry_agent, None, ""
+    job.pop(recovery.FLAG, None)  # it worked: nothing to report as a failure
+    if (final_response.strip() and not _is_cron_silence_response(final_response)
+            and _cron_failure_marker_error(final_response) is None):
+        final_response = recovery.success_note(final_response)
+    logger.info("Job '%s': recovery turn produced the answer", job_id)
+    return retry_agent, result, final_response
 
 
 def _teardown_cron_agent(
@@ -2884,6 +2956,15 @@ def _compose_run_delivery(
                 # The one alert on entering a provider-window hold says so (#89376).
                 + hold_notice(job, job.get("_quota_hold_seconds"))
             )
+            from cron import recovery
+            _recovery = recovery.flagged(job)
+            if _recovery is not None:
+                # cron.recovery is on: the job's lane gets plain language; the operator notice (with its
+                # CLI commands) goes to the log, or to cron.recovery.technical_notice.
+                job["_recovery_technical_notice"] = deliver_content
+                logger.warning("Job '%s' operator notice: %s", job["id"], deliver_content)
+                deliver_content = recovery.plain_notice(
+                    job.get("name") or job["id"], err, tried=bool(_recovery.get("tried")))
     return deliver_content, blocked_config, blocked_config_silent, incident_acked, failure_incident_id
 
 
@@ -3003,6 +3084,7 @@ def _save_compose_deliver(
     ) = _compose_run_delivery(
         job, success=d.success, error=d.error, final_response=final_response,
         output_file=output_file, agent_declared=d.agent_declared)
+    _send_recovery_technical_notice(job, fence, adapters=adapters, loop=loop)
     # Whitespace-only == empty: skip delivery; the guard below marks it a soft failure.
     d.should_deliver = bool(deliver_content.strip()) and not _silent_alert
     if d.should_deliver and not d.success and job.get("_model_unreachable"):
@@ -3075,6 +3157,28 @@ def _save_compose_deliver(
             raise
         d.delivery_error = str(de)
         logger.error("Delivery failed for job %s: %s", job["id"], de)
+
+
+def _send_recovery_technical_notice(job: dict, fence: _FireOwnership, *, adapters, loop) -> None:
+    """With ``cron.recovery.technical_notice`` naming a target, send the operator notice (the one with CLI
+    commands) there, best-effort; the default ``log`` already has it. The run flags never outlive the fire."""
+    from cron import recovery
+    flagged = job.pop(recovery.FLAG, None)
+    text = job.pop("_recovery_technical_notice", None)
+    target = str((flagged or {}).get("technical_notice") or "log") if isinstance(flagged, dict) else "log"
+    if not text or target.lower() == "log" or fence.lost():
+        return
+    try:
+        with fence.side_effect_fence() as owns:
+            if not owns:
+                return
+            routed = {k: v for k, v in job.items() if k != "execution_id"}
+            routed.update(deliver=target, failure_deliver=target)
+            error = _deliver_result(routed, text, adapters=adapters, loop=loop, for_failure=True)
+        if error:
+            logger.warning("Job '%s': operator notice not delivered: %s", job["id"], error)
+    except Exception as exc:  # never breaks the job's own delivery
+        logger.warning("Job '%s': operator notice not delivered (%s)", job["id"], type(exc).__name__)
 
 
 def _deliver_crash_failure(
