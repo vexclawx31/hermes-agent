@@ -10,6 +10,7 @@ import re
 import shlex
 import threading
 import unicodedata
+from typing import Optional
 from urllib.parse import unquote_plus
 
 # Shared with agent/file_safety's read-block list so the two defenses can't
@@ -1947,26 +1948,196 @@ class ProviderEgressRedactionError(RuntimeError):
     """Raised when a provider-bound payload cannot be safely redacted."""
 
 
+# Inline image data at the egress boundary. The secret patterns read chance runs inside image
+# base64 (``eyJ…``, ``sk-…``-like stretches) as tokens and rewrite them, which damages the image:
+# the provider then answers "image_url must be valid base64" and the turn fails on every retry.
+# Measured on random 234k-char JPEG payloads: about half were altered.
+#
+# The boundary, exactly: the DATA field of an image part in a provider message's content is
+# opaque media and is not read by the secret patterns, when it is strict base64 that a full image
+# decode accepts (no decoder installed: no exemption). That is an integrity check, not a content promise: image bytes can still carry
+# anything a picture can (pixels, metadata, bytes after the image end), and nothing here inspects
+# that. Everything else keeps the normal redaction: every other field of the part, any data that
+# does not decode as a raster image (text, SVG, HTML, empty, damaged, truncated), image data in an
+# ordinary string, and an image-shaped dictionary anywhere else in the payload (tool-call
+# arguments, a tool result's JSON, an auxiliary request's other fields).
+_EGRESS_IMAGE_PART_TYPES = frozenset({"image_url", "input_image", "image"})
+_IMAGE_DATA_URL_PREFIX_RE = re.compile(r"data:image/[A-Za-z0-9.+-]{1,40};base64,", re.ASCII)
+# Decoded-size ceiling for the validation; larger data is not validated, so not exempt.
+_IMAGE_VALIDATE_MAX_BYTES = 32 * 1024 * 1024
+# Verdicts by content hash: the same image is re-sent on every later call of a session, and a
+# full decode per call would be paid again each time. Bounded; the oldest verdicts fall out.
+_IMAGE_VERDICT_CACHE_MAX = 512
+_IMAGE_VERDICTS: dict = {}
+_IMAGE_VERDICT_LOCK = threading.Lock()
+
+
+def _decodes_as_raster_image(raw: bytes) -> Optional[bool]:
+    """Full decode of *raw* as a raster image: True or False. None when no decoder is installed
+    (Pillow missing) and the signature looks like an image: unverified, which is never a yes."""
+    from agent.image_routing import _sniff_mime_from_bytes
+
+    mime = _sniff_mime_from_bytes(raw)
+    if mime is None or mime == "image/svg+xml":
+        return False
+    try:
+        from PIL import Image
+    except ImportError:
+        return None
+    from io import BytesIO
+
+    try:
+        with Image.open(BytesIO(raw)) as image:
+            image.load()
+        return True
+    except Exception:
+        return False
+
+
+def raster_image_verdict(data) -> Optional[bool]:
+    """Whether *data* is strict base64 (no whitespace, no foreign characters) that fully decodes as
+    a raster image: True, False, or None when that cannot be verified (too large to validate, or no
+    image decoder installed). Cached by content hash."""
+    if not isinstance(data, str) or not data:
+        return False
+    if len(data) > (_IMAGE_VALIDATE_MAX_BYTES * 4) // 3 + 4:
+        return None
+    import hashlib
+
+    key = hashlib.sha256(data.encode("utf-8", "surrogatepass")).digest()
+    with _IMAGE_VERDICT_LOCK:
+        if key in _IMAGE_VERDICTS:
+            return _IMAGE_VERDICTS[key]
+    import base64
+    import binascii
+
+    try:
+        raw = base64.b64decode(data, validate=True)
+    except (binascii.Error, ValueError):
+        verdict: Optional[bool] = False
+    else:
+        verdict = _decodes_as_raster_image(raw)
+    with _IMAGE_VERDICT_LOCK:
+        _IMAGE_VERDICTS[key] = verdict
+        while len(_IMAGE_VERDICTS) > _IMAGE_VERDICT_CACHE_MAX:
+            _IMAGE_VERDICTS.pop(next(iter(_IMAGE_VERDICTS)))
+    return verdict
+
+
+def is_raster_image_base64(data) -> bool:
+    """True only when :func:`raster_image_verdict` verified the image. Unverified is not exempt:
+    the exemption fails closed when the decoder is missing."""
+    return raster_image_verdict(data) is True
+
+
+def raster_image_data_url_verdict(value) -> Optional[bool]:
+    """:func:`raster_image_verdict` for a ``data:image/<type>;base64,`` URL; anything else is False."""
+    if not isinstance(value, str):
+        return False
+    prefix = _IMAGE_DATA_URL_PREFIX_RE.match(value)
+    return False if prefix is None else raster_image_verdict(value[prefix.end():])
+
+
+def is_raster_image_data_url(value) -> bool:
+    """True for ``data:image/<type>;base64,<strict base64 of a verified raster image>`` and nothing else."""
+    return raster_image_data_url_verdict(value) is True
+
+
+def _same_or(new: dict, old: dict) -> dict:
+    return old if all(new[key] is item for key, item in old.items()) else new
+
+
+def _redact_dict_keeping(value: dict, keep: frozenset) -> dict:
+    """Redact every item of *value* except the keys in *keep*; clean dicts come back by identity."""
+    return _same_or({key: (item if key in keep else _redact_plain(item)) for key, item in value.items()}, value)
+
+
+def _redact_image_part(part: dict) -> dict:
+    """Redact an image content part, passing only its validated inline image data through."""
+    keep = set()
+    replaced = {}
+    image_url = part.get("image_url")
+    if is_raster_image_data_url(image_url):
+        keep.add("image_url")
+    elif isinstance(image_url, dict) and is_raster_image_data_url(image_url.get("url")):
+        replaced["image_url"] = _redact_dict_keeping(image_url, frozenset({"url"}))
+    source = part.get("source")
+    if (isinstance(source, dict) and source.get("type") == "base64"
+            and is_raster_image_base64(source.get("data"))):
+        replaced["source"] = _redact_dict_keeping(source, frozenset({"data"}))
+    return _same_or({
+        key: replaced[key] if key in replaced else item if key in keep else _redact_plain(item)
+        for key, item in part.items()
+    }, part)
+
+
+def _redact_content_parts(parts: list) -> list:
+    """A message's content part list: image parts get the data exemption, everything else none."""
+    items = [
+        _redact_image_part(part) if isinstance(part, dict) and part.get("type") in _EGRESS_IMAGE_PART_TYPES
+        else _redact_plain(part)
+        for part in parts
+    ]
+    return parts if all(a is b for a, b in zip(items, parts)) else items
+
+
+def _redact_message(message: dict) -> dict:
+    """One provider message (a dict with a ``role``). Only its ``content`` can hold image parts:
+    a part list, or a tool result's ``_multimodal`` envelope around one."""
+    items = {}
+    for key, item in message.items():
+        if key == "content" and isinstance(item, list):
+            items[key] = _redact_content_parts(item)
+        elif (key == "content" and isinstance(item, dict) and item.get("_multimodal") is True
+              and isinstance(item.get("content"), list)):
+            inner = {k: (_redact_content_parts(v) if k == "content" else _redact_plain(v)) for k, v in item.items()}
+            items[key] = _same_or(inner, item)
+        else:
+            items[key] = _redact_plain(item)
+    return _same_or(items, message)
+
+
+def _redact_message_list(messages: list) -> list:
+    items = [
+        _redact_message(item) if isinstance(item, dict) and isinstance(item.get("role"), str) else _redact_plain(item)
+        for item in messages
+    ]
+    return messages if all(a is b for a, b in zip(items, messages)) else items
+
+
+def _redact_plain(value):
+    """Redact every string in *value*, with no exemption at any depth."""
+    if isinstance(value, str):
+        return redact_sensitive_text(value, force=True)
+    if isinstance(value, list):
+        items = [_redact_plain(item) for item in value]
+        return value if all(a is b for a, b in zip(items, value)) else items
+    if isinstance(value, tuple):
+        items = tuple(_redact_plain(item) for item in value)
+        return value if all(a is b for a, b in zip(items, value)) else items
+    if isinstance(value, dict):
+        return _same_or({key: _redact_plain(item) for key, item in value.items()}, value)
+    return value
+
+
 def redact_provider_payload(value):
     """Return a redacted provider-bound copy, reusing clean objects by identity.
 
     This is the single mandatory egress policy for transcript and auxiliary
     messages. Callers intentionally do not catch failures: an unredactable
     payload must never be sent.
+
+    Two shapes carry provider messages: a list of messages (the transcript), and request kwargs
+    whose ``messages`` is such a list. Only there, and only in a message's content, is validated
+    inline image data passed through as opaque media (see ``_EGRESS_IMAGE_PART_TYPES``).
     """
     try:
-        if isinstance(value, str):
-            return redact_sensitive_text(value, force=True)
         if isinstance(value, list):
-            items = [redact_provider_payload(item) for item in value]
-            return value if all(a is b for a, b in zip(items, value)) else items
-        if isinstance(value, tuple):
-            items = tuple(redact_provider_payload(item) for item in value)
-            return value if all(a is b for a, b in zip(items, value)) else items
-        if isinstance(value, dict):
-            items = {key: redact_provider_payload(item) for key, item in value.items()}
-            return value if all(items[key] is item for key, item in value.items()) else items
-        return value
+            return _redact_message_list(value)
+        if isinstance(value, dict) and isinstance(value.get("messages"), list) and "role" not in value:
+            return _same_or({key: (_redact_message_list(item) if key == "messages" else _redact_plain(item))
+                             for key, item in value.items()}, value)
+        return _redact_plain(value)
     except Exception as exc:
         raise ProviderEgressRedactionError("provider payload redaction failed") from exc
 
