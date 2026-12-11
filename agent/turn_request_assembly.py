@@ -200,8 +200,15 @@ def assemble_api_request(
     # Mandatory final provider-egress boundary. This operates on the request
     # copy and raises closed if redaction cannot complete; persisted history is
     # never mutated.
+    from agent.message_sanitization import replace_undecodable_images
     from agent.redact import redact_provider_payload
 
+    # An inline image that is not a decodable raster image is swapped for a note first: one bad
+    # image must not fail the request. Valid image data then passes redaction untouched.
+    _bad_images = replace_undecodable_images(api_messages)
+    if _bad_images:
+        logger.warning("%sReplaced undecodable inline image data in %d message(s) before sending",
+                       agent.log_prefix, _bad_images)
     api_messages = redact_provider_payload(api_messages)
 
     # No send-time pad loop here: ``repair_empty_non_final_messages`` (inside

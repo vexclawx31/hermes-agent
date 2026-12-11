@@ -12,7 +12,7 @@ import json
 import logging
 import re
 from functools import partial
-from typing import Any, Callable, Iterable, NamedTuple
+from typing import Any, Callable, Iterable, NamedTuple, Optional
 
 from agent.agent_runtime_helpers_placeholders import _INTERRUPTED_PLACEHOLDER, hidden_interrupt_placeholder_row
 from agent.message_metadata import DB_ROW_SNAPSHOT
@@ -441,7 +441,72 @@ _IMAGE_CORRUPT_PHRASES = (
     # recovers instead of exhausting retries. (issue #76884; complements the proactive full-decode
     # validation in tools/vision_tools._normalize_to_supported_image)
     "failed to decode image",
+    # ChatGPT-account Codex backend when an inline image is not decodable base64 (seen when the
+    # payload was damaged on the way out). The same copy is re-sent on every retry.
+    "image_url must be valid base64",
 )
+
+_UNDECODABLE_IMAGE_NOTE = (
+    "[Image removed before sending: its data was not a valid image (wrong type, empty or damaged). "
+    "Fetch it again or continue without it.]"
+)
+
+
+def _inline_image_data_is_bad(part: dict) -> bool:
+    """True when an image part carries inline data that is not a decodable raster image.
+
+    Remote references (``https://``, file ids) are not inline data and are never judged here."""
+    from agent.redact import is_raster_image_base64, is_raster_image_data_url
+
+    url = part.get("image_url")
+    if isinstance(url, dict):
+        url = url.get("url")
+    if isinstance(url, str) and url[:5].lower() == "data:":
+        return not is_raster_image_data_url(url)
+    source = part.get("source")
+    if isinstance(source, dict) and source.get("type") == "base64":
+        return not is_raster_image_base64(source.get("data"))
+    if "image_url" in part and not (isinstance(url, str) and url.strip()):
+        return True
+    return False
+
+
+def _replace_bad_image_parts(parts: list) -> Optional[list]:
+    """A new part list with each undecodable inline image swapped for a text note; None if all are fine."""
+    out, changed = [], False
+    for part in parts:
+        if isinstance(part, dict) and part.get("type") in _IMAGE_PART_TYPES and _inline_image_data_is_bad(part):
+            out.append({"type": "input_text" if part.get("type") == "input_image" else "text",
+                        "text": _UNDECODABLE_IMAGE_NOTE})
+            changed = True
+        else:
+            out.append(part)
+    return out if changed else None
+
+
+def replace_undecodable_images(api_messages: Any) -> int:
+    """Send-path guard: swap every inline image that is not a decodable raster image for a note.
+
+    One bad image (HTML saved as .jpg, SVG, empty or damaged base64) must not fail the whole
+    request. Works on the per-call ``api_messages`` copy and only ever assigns new containers,
+    so history objects shared with that copy are never rewritten. Returns the number of
+    messages changed."""
+    if not isinstance(api_messages, list):
+        return 0
+    changed = 0
+    for msg in api_messages:
+        content = msg.get("content") if isinstance(msg, dict) else None
+        if isinstance(content, list):
+            new_parts = _replace_bad_image_parts(content)
+            if new_parts is not None:
+                msg["content"] = new_parts
+                changed += 1
+        elif isinstance(content, dict) and content.get("_multimodal") is True and isinstance(content.get("content"), list):
+            new_parts = _replace_bad_image_parts(content["content"])
+            if new_parts is not None:
+                msg["content"] = {**content, "content": new_parts}
+                changed += 1
+    return changed
 
 def strip_images_for_rejecting_model(agent: Any, api_messages: Any) -> bool:
     """Send-path image strip for a model that rejected image content (see turn_recovery).
@@ -487,7 +552,7 @@ __all__ = [
     "deterministic_call_id", "matches_reasoning_echo_family", "needs_reasoning_echo",
     "normalize_provider_tool_call_ids", "reapply_reasoning_echo", "reasoning_echo_family",
     "reasoning_replay_route", "record_reasoning_field_rejection", "rejected_reasoning_carriers",
-    "route_reasoning_carriers",
+    "replace_undecodable_images", "route_reasoning_carriers",
     "sanitize_outbound_kwargs", "stale_thinking_reaches_wire", "strip_images_for_rejecting_model",
     "tool_call_id_variants", "tool_result_id_variants", "uniquify_tool_call_ids",
 ]

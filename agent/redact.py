@@ -1947,12 +1947,75 @@ class ProviderEgressRedactionError(RuntimeError):
     """Raised when a provider-bound payload cannot be safely redacted."""
 
 
+# Inline image data at the egress boundary. The secret patterns read chance runs inside image
+# base64 (``eyJ…``, ``sk-…``-like stretches) as tokens and rewrite them, which damages the image:
+# the provider then answers "image_url must be valid base64" and the turn fails on every retry.
+# Measured on random 234k-char JPEG payloads: about half were altered. So the DATA of an image
+# part passes through untouched, but only when it is strict base64 that decodes to raster image
+# bytes (magic-byte sniff). Text, SVG, HTML, empty or damaged data is not exempt and is redacted
+# like any other string; every other field of the part is always redacted.
+_EGRESS_IMAGE_PART_TYPES = frozenset({"image_url", "input_image", "image"})
+_IMAGE_DATA_URL_PREFIX_RE = re.compile(r"data:image/[A-Za-z0-9.+-]{1,40};base64,", re.ASCII)
+
+
+def is_raster_image_base64(data) -> bool:
+    """True when ``data`` is strict base64 (no whitespace, no foreign characters) of raster image bytes."""
+    if not isinstance(data, str) or not data:
+        return False
+    import base64
+    import binascii
+
+    try:
+        raw = base64.b64decode(data, validate=True)
+    except (binascii.Error, ValueError):
+        return False
+    from agent.image_routing import _sniff_mime_from_bytes
+
+    mime = _sniff_mime_from_bytes(raw)
+    return mime is not None and mime != "image/svg+xml"
+
+
+def is_raster_image_data_url(value) -> bool:
+    """True for ``data:image/<type>;base64,<strict base64 of raster image bytes>`` and nothing else."""
+    if not isinstance(value, str):
+        return False
+    prefix = _IMAGE_DATA_URL_PREFIX_RE.match(value)
+    return prefix is not None and is_raster_image_base64(value[prefix.end():])
+
+
+def _redact_dict_keeping(value: dict, keep: frozenset) -> dict:
+    """Redact every item of ``value`` except the keys in ``keep``; clean dicts come back by identity."""
+    items = {key: (item if key in keep else redact_provider_payload(item)) for key, item in value.items()}
+    return value if all(items[key] is item for key, item in value.items()) else items
+
+
+def _redact_image_part(part: dict) -> dict:
+    """Redact an image content part, passing only validated inline image data through."""
+    keep = set()
+    replaced = {}
+    image_url = part.get("image_url")
+    if is_raster_image_data_url(image_url):
+        keep.add("image_url")
+    elif isinstance(image_url, dict) and is_raster_image_data_url(image_url.get("url")):
+        replaced["image_url"] = _redact_dict_keeping(image_url, frozenset({"url"}))
+    source = part.get("source")
+    if (isinstance(source, dict) and source.get("type") == "base64"
+            and is_raster_image_base64(source.get("data"))):
+        replaced["source"] = _redact_dict_keeping(source, frozenset({"data"}))
+    items = {
+        key: replaced[key] if key in replaced else item if key in keep else redact_provider_payload(item)
+        for key, item in part.items()
+    }
+    return part if all(items[key] is item for key, item in part.items()) else items
+
+
 def redact_provider_payload(value):
     """Return a redacted provider-bound copy, reusing clean objects by identity.
 
     This is the single mandatory egress policy for transcript and auxiliary
     messages. Callers intentionally do not catch failures: an unredactable
-    payload must never be sent.
+    payload must never be sent. Validated inline image data is the one thing
+    that passes through unread (see ``_EGRESS_IMAGE_PART_TYPES``).
     """
     try:
         if isinstance(value, str):
@@ -1964,6 +2027,8 @@ def redact_provider_payload(value):
             items = tuple(redact_provider_payload(item) for item in value)
             return value if all(a is b for a, b in zip(items, value)) else items
         if isinstance(value, dict):
+            if value.get("type") in _EGRESS_IMAGE_PART_TYPES:
+                return _redact_image_part(value)
             items = {key: redact_provider_payload(item) for key, item in value.items()}
             return value if all(items[key] is item for key, item in value.items()) else items
         return value

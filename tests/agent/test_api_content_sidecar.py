@@ -586,7 +586,8 @@ class TestWireInvariant:
         the same view — same contract as the string sidecar path."""
         make_agent, handler, db, sid = wire_env
         from run_agent import AIAgent
-        image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+        # Real PNG magic bytes: the send path swaps undecodable inline image data for a note.
+        image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}}
         turn = [{"type": "text", "text": "what is this"}, image]
 
         agent1 = make_agent()
@@ -605,6 +606,25 @@ class TestWireInvariant:
             agent2.run_conversation("second question", conversation_history=history, task_id="t2")
         replayed = _user_messages(_chat_requests(handler)[0])[0]["content"]
         assert replayed == history[0]["content"]
+
+    def test_a_damaged_inline_image_is_a_note_on_the_wire_and_the_good_one_is_untouched(self, wire_env):
+        """One undecodable image must not fail the request: it goes out as a note, the valid
+        image next to it goes out byte for byte, and the stored turn keeps what the user sent."""
+        from agent.message_sanitization import _UNDECODABLE_IMAGE_NOTE
+
+        make_agent, handler, db, sid = wire_env
+        from run_agent import AIAgent
+        good = {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}}
+        damaged = {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,/9j/4AAQ***SkZJRg=="}}
+        turn = [{"type": "text", "text": "compare these"}, good, damaged]
+
+        agent = make_agent()
+        with patch.object(AIAgent, "_model_supports_vision", return_value=True):
+            agent.run_conversation(list(turn), conversation_history=[], task_id="t1")
+
+        sent = _user_messages(_chat_requests(handler)[0])[0]["content"]
+        assert sent[1] == good
+        assert sent[2] == {"type": "text", "text": _UNDECODABLE_IMAGE_NOTE}
 
 
 # ---------------------------------------------------------------------------
