@@ -680,6 +680,21 @@ def _pre_tool_block(agent, ref: _ToolCallRef):
         return None, ref.args
 
 
+def _tool_call_policy_block(agent, ref: _ToolCallRef) -> str | None:
+    """An agent-scoped tool policy (``agent._tool_call_policy``, set on the instance by its owner: the cron
+    recovery turn's read-only gate, cron/recovery.py) decides before plugin hooks, approvals and dispatch.
+    It sees the real tool name (the ``tool_call`` bridge is already unwrapped) and returns None to allow or
+    the refusal the model sees. A policy that raises refuses the call."""
+    policy = getattr(agent, "__dict__", {}).get("_tool_call_policy")
+    if policy is None:
+        return None
+    try:
+        return policy(ref.name, ref.args)
+    except Exception:
+        logger.warning("tool policy failed for %s; call refused", ref.name, exc_info=True)
+        return f"'{ref.name}' was not run: the tool policy for this turn could not be evaluated."
+
+
 def _dispatch_authorized_once(
     agent,
     state: _ManagedToolResult,
@@ -691,7 +706,8 @@ def _dispatch_authorized_once(
     begin_execution,
     authorization_gate: _ConcurrentToolAuthorizationGate | None,
 ) -> Any:
-    """Hermes policy (scope → plugin pre-hooks → pruned-arg check → guardrails) then the one real dispatch.
+    """Hermes policy (scope → agent tool policy → plugin pre-hooks → pruned-arg check → guardrails) then the
+    one real dispatch.
 
     Plugin ``modify`` hooks may rewrite ``ref.args`` (mirrored into ``state.args``).
     ``begin_execution`` (concurrent start-order gate) is advanced exactly once on every
@@ -704,6 +720,9 @@ def _dispatch_authorized_once(
             callback()
 
     block_message, block_error_type = scope_block, "tool_scope_block"
+    if block_message is None:
+        block_message = _tool_call_policy_block(agent, ref)
+        block_error_type = "tool_policy_block"
     if block_message is None:
         block_error_type = "plugin_block"
         resolve = lambda: _pre_tool_block(agent, ref)

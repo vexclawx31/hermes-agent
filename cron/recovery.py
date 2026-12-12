@@ -7,34 +7,62 @@ Off by default; a profile turns it on in config.yaml::
         enabled: true
         max_seconds: 300          # wall-clock cap for the recovery turn
         max_turns: 15             # model/tool iteration cap for the recovery turn
-        technical_notice: log     # "log", or a delivery target (e.g. "slack:C0OPS") for the operator notice
+        read_tools: []            # extra read-only tool names the recovery turn may call (e.g. a recall tool)
 
 When an agent run fails for a reason a retry can plausibly fix, ``run_job`` builds a fresh agent and runs
-the job once more with the error in front of it (:func:`prompt`), under both caps and without the ``cronjob``
-toolset (``messaging`` is never available to a cron agent), so the turn cannot edit jobs or send anywhere but
-the job's own delivery. A failure a retry cannot fix (sign-in, billing, a blocked or missing model, a policy
-block, a stopped run, the unreachable-model and quota-hold cases that have their own handling) gets no turn.
+the job once more with the error in front of it (:func:`prompt`), under both caps. The retry is restricted:
+
+* It may only call read-type tools. :class:`ReadOnlyGate` is installed on the retry agent and consulted at
+  the one tool dispatch seam (``agent/tool_executor.py`` ``_dispatch_authorized_once``), before plugin hooks
+  and before the tool runs. It is an allowlist (:data:`READ_TOOLS` plus ``read_tools``): terminal, code
+  execution, file writes, memory and skill writes, delegation, sends, job and config edits, connector and
+  plugin tools and anything unknown are refused. A retry that was refused a tool is not delivered: the job
+  needs tools a retry may not use, so it gets the plain notice instead.
+* A job that needs acting tools gets no retry at all (:func:`needs_acting_tools`): its own toolset list names
+  one, or the failed attempt had already called one (it may have acted; replaying could repeat that).
+* No retry while the failed worker is still running (:func:`worker_settled`), or when the model runtime
+  executes tools outside Hermes' dispatch (:func:`external_runtime`), where the gate cannot be enforced.
+
+A failure a retry cannot fix (sign-in, billing, a blocked or missing model, a policy block, a stopped run,
+the unreachable-model and quota-hold cases that have their own handling) gets no turn either.
 
 With recovery enabled every failure message that reaches the job's failure lane is plain language
-(:func:`plain_notice`; a blocked setup and an agent-declared failure included): what failed, what was tried, what is needed. The operator notice with its
-``hermes cron ...`` commands goes to the log, or to ``technical_notice`` when that names a target.
+(:func:`plain_notice`; a blocked setup and an agent-declared failure included): what failed, what was tried,
+what is needed. The operator notice with its ``hermes cron ...`` commands goes to the log only.
 """
 
 from __future__ import annotations
 
+import concurrent.futures
 import logging
 import time
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import Any, Iterable, Optional
 
 logger = logging.getLogger(__name__)
 
 # Stamped on the job dict by ``run_job`` and carried across the authority boundary with the other run
-# flags (gateway/session_cron.py RUN_JOB_FLAGS): {"tried": bool, "technical_notice": str}.
+# flags (gateway/session_cron.py RUN_JOB_FLAGS): {"tried": bool}.
 FLAG = "_recovery"
 
 DEFAULT_MAX_SECONDS = 300.0
 DEFAULT_MAX_TURNS = 15
+# How long the failed attempt's worker gets to finish before the retry is given up.
+SETTLE_SECONDS = 10.0
+
+# The only tools a recovery turn may call: they read, search or look, and change nothing outside the turn
+# (``todo_list`` is the turn's own in-memory plan). Everything else is refused at dispatch.
+READ_TOOLS = frozenset({
+    "read_file", "search_files", "web_search", "web_extract", "vision_analyze", "session_search",
+    "skill_view", "skills_list", "todo_list", "tool_search", "tool_describe",
+})
+# Toolsets whose purpose is acting. A job whose own ``enabled_toolsets`` names one is a job that needs to act.
+ACTING_TOOLSETS = frozenset({
+    "terminal", "code_execution", "delegation", "cronjob", "messaging", "browser", "computer_use",
+    "debugging", "coding", "connections", "kanban", "image_gen", "video_gen", "tts",
+})
+# Model runtimes that run tools themselves, outside Hermes' dispatch.
+_EXTERNAL_API_MODES = frozenset({"codex_app_server"})
 
 # FailoverReason values a second attempt cannot fix: they need the owner (sign in, pay, change the job).
 _NEEDS_OWNER = {
@@ -73,7 +101,7 @@ class Settings:
     enabled: bool = False
     max_seconds: float = DEFAULT_MAX_SECONDS
     max_turns: int = DEFAULT_MAX_TURNS
-    technical_notice: str = "log"
+    read_tools: tuple[str, ...] = ()
 
 
 def settings(cfg: Any) -> Settings:
@@ -89,12 +117,13 @@ def settings(cfg: Any) -> Settings:
             return default
         return float(value)
 
-    target = raw.get("technical_notice")
+    extra = raw.get("read_tools")
+    names = tuple(sorted({n.strip() for n in extra if isinstance(n, str) and n.strip()})) if isinstance(extra, list) else ()
     return Settings(
         enabled=raw.get("enabled") is True,
         max_seconds=_number("max_seconds", DEFAULT_MAX_SECONDS),
         max_turns=max(1, int(_number("max_turns", DEFAULT_MAX_TURNS))),
-        technical_notice=target.strip() if isinstance(target, str) and target.strip() else "log",
+        read_tools=names,
     )
 
 
@@ -127,11 +156,92 @@ def prompt(job_prompt: str, error_text: str) -> str:
         f"{error}\n"
         "Do the job again now, once, working around the step that failed (for example: skip or describe a "
         "file or image that cannot be read, use another source, or leave that part out and say so in one "
-        "line). Rules for this attempt: do not create, edit, pause or remove scheduled jobs; do not change "
-        "any configuration, credentials or settings; do not send messages yourself (your final answer is "
-        "delivered the usual way). If the job cannot be done, answer in two or three plain sentences: what "
-        "failed, what you tried, and what you need from the owner. No commands, no stack traces.]"
+        "line). This attempt is read-only: only reading, searching and looking tools work; commands, file "
+        "changes, memory or skill changes, delegation, job or settings changes and sending messages are "
+        "refused (your final answer is delivered the usual way). If the job needs one of those, do not work "
+        "around it. If the job cannot be done, answer in two or three plain sentences: what failed, what you "
+        "tried, and what you need from the owner. No commands, no stack traces.]"
     )
+
+
+class ReadOnlyGate:
+    """The recovery turn's tool policy: an allowlist consulted at dispatch for every tool call of the agent
+    it is installed on (``agent._tool_call_policy``). Returns None to let a call run, or the refusal the model
+    sees. Unknown tools are refused. ``refused`` records what was turned away."""
+
+    def __init__(self, extra: Iterable[str] = ()):
+        self.allowed = READ_TOOLS | frozenset(extra)
+        self.refused: list[str] = []
+
+    def __call__(self, tool_name: str, args: Any = None) -> Optional[str]:
+        if tool_name in self.allowed:
+            return None
+        self.refused.append(str(tool_name))
+        return (f"'{tool_name}' was not run: this is a read-only recovery attempt, and only reading and "
+                "searching tools are available. Do not try another way to do the same thing. If the job needs "
+                "it, say so in your final answer.")
+
+
+def install_gate(agent: Any, cfg_settings: Settings) -> ReadOnlyGate:
+    """Put the read-only gate on *agent* (the dispatch seam reads ``_tool_call_policy`` from the instance)."""
+    gate = ReadOnlyGate(cfg_settings.read_tools)
+    agent._tool_call_policy = gate
+    return gate
+
+
+def _called_tools(agent: Any) -> Optional[list[str]]:
+    """Tool names the agent's transcript shows it called; None when the transcript cannot be read."""
+    messages = getattr(agent, "_session_messages", None)
+    if not isinstance(messages, list):
+        return None
+    names: list[str] = []
+    for message in messages:
+        calls = message.get("tool_calls") if isinstance(message, dict) else None
+        for call in calls if isinstance(calls, list) else ():
+            function = call.get("function") if isinstance(call, dict) else getattr(call, "function", None)
+            name = function.get("name") if isinstance(function, dict) else getattr(function, "name", None)
+            names.append(str(name or "?"))
+    return names
+
+
+def needs_acting_tools(job: dict, failed_agent: Any, cfg_settings: Settings) -> Optional[str]:
+    """Why this job gets no read-only retry, or None. It needs acting tools when its own toolset list names
+    one, or when the failed attempt had already called a tool outside the read list (it may have acted, and
+    a replay could repeat that). A transcript that cannot be read counts as "may have acted"."""
+    per_job = job.get("enabled_toolsets")
+    declared = sorted(ACTING_TOOLSETS.intersection(str(n) for n in per_job)) if isinstance(per_job, list) else []
+    if declared:
+        return f"the job's toolsets include {', '.join(declared)}"
+    called = _called_tools(failed_agent)
+    if called is None:
+        return "the failed attempt's tool calls could not be read"
+    allowed = READ_TOOLS | frozenset(cfg_settings.read_tools)
+    acted = sorted({name for name in called if name not in allowed})
+    if acted:
+        return f"the failed attempt had already called {', '.join(acted)}"
+    return None
+
+
+def external_runtime(runtime: Any) -> bool:
+    """Whether the model runtime executes tools itself (an ACP command, the Codex app server), so the
+    read-only gate at Hermes' dispatch would not cover them."""
+    if not isinstance(runtime, dict):
+        return True
+    return bool(runtime.get("command")) or str(runtime.get("api_mode") or "") in _EXTERNAL_API_MODES
+
+
+def worker_settled(worker_state: Any, seconds: float = SETTLE_SECONDS) -> bool:
+    """Whether the failed attempt's worker has finished (waits up to *seconds*). No recorded worker, or one
+    still running after the wait, is not settled: the retry must never run beside the attempt it replaces."""
+    future = worker_state.get("future") if isinstance(worker_state, dict) else None
+    if future is None or not hasattr(future, "done"):
+        return False
+    if not future.done():
+        try:
+            concurrent.futures.wait({future}, timeout=max(0.0, float(seconds)))
+        except Exception:
+            return False
+    return bool(future.done())
 
 
 class Deadline:
@@ -174,12 +284,12 @@ def plain_notice(job_name: str, error_text: str, *, tried: bool, cause: Optional
            else "I did not retry, because trying again cannot fix this." if why in _NEEDS_OWNER
            else "I did not retry.")
     need = _WHAT_IS_NEEDED.get(why, "Please take a look when you can; the details are in the run log.")
-    return f"⚠️ '{job_name}' did not run: {cause}. {did} Nothing was posted. {need}"
+    return f"⚠️ '{job_name}' failed: {cause}. {did} The scheduled post did not go out. {need}"
 
 
-def flag(job: dict, *, tried: bool, cfg_settings: Settings) -> None:
+def flag(job: dict, *, tried: bool) -> None:
     """Record on the job dict that this failed fire's notice is the plain one (read by the scheduler)."""
-    job[FLAG] = {"tried": bool(tried), "technical_notice": cfg_settings.technical_notice}
+    job[FLAG] = {"tried": bool(tried)}
 
 
 def flagged(job: dict) -> Optional[dict]:

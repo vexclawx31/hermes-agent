@@ -2611,11 +2611,12 @@ def _recovery_turn(
     worker_state: dict,
 ):
     """After a failed agent run: one more attempt on a FRESH agent with the error in front of it, capped in
-    wall time and turns and without the ``cronjob`` toolset (cron/recovery.py). Returns ``(agent, result,
-    final_response)`` when it produced an answer; ``(agent, None, "")`` when the retry failed too, and None
-    when no retry was made: in both the caller re-raises the FIRST error, so the failure is reported and
-    classified as what really went wrong. With recovery enabled, a failure is flagged on *job* either way
-    so its notice is the plain one."""
+    wall time and turns and read-only (cron/recovery.py: every tool call of the retry agent passes
+    ``recovery.ReadOnlyGate`` at dispatch). Returns ``(agent, result, final_response)`` when it produced an
+    answer; ``(agent, None, "")`` when the retry failed too or was refused a tool, and None when no retry was
+    made: in both the caller re-raises the FIRST error, so the failure is reported and classified as what
+    really went wrong. With recovery enabled, a failure is flagged on *job* either way so its notice is the
+    plain one."""
     from cron import recovery
     from dataclasses import replace
 
@@ -2633,11 +2634,24 @@ def _recovery_turn(
     except Exception:  # classification must never mask the real failure
         logger.debug("Job '%s': recovery classification failed", job_id)
     if not recovery.recoverable(error_text, stopped=stopped, unreachable=unreachable, quota_hold=quota_hold):
-        recovery.flag(job, tried=False, cfg_settings=rs)
+        recovery.flag(job, tried=False)
         logger.info("Job '%s': no recovery turn (reason=%s stopped=%s unreachable=%s quota_hold=%s)",
                     job_id, recovery.reason(error_text), stopped, unreachable, quota_hold)
         return None
-    recovery.flag(job, tried=True, cfg_settings=rs)
+    # The retry is read-only and enforced at Hermes' tool dispatch: not for a runtime that runs tools itself,
+    # not for a job that needs acting tools (or had already used one), not beside a worker still running.
+    refusal = None
+    if recovery.external_runtime(setup.runtime):
+        refusal = "the model runtime runs tools outside Hermes' dispatch"
+    else:
+        refusal = recovery.needs_acting_tools(job, agent, rs)
+    if refusal is None and not recovery.worker_settled(worker_state):
+        refusal = "the failed attempt's worker has not stopped"
+    if refusal is not None:
+        recovery.flag(job, tried=False)
+        logger.info("Job '%s': no recovery turn (%s)", job_id, refusal)
+        return None
+    recovery.flag(job, tried=True)
     logger.warning("Job '%s': first attempt failed (%s); one recovery turn (max %ss, %s turns)",
                    job_id, error_text[:300], int(rs.max_seconds), rs.max_turns)
     # The failed agent is done: release it before building the next one (the run's finally only knows one).
@@ -2649,6 +2663,7 @@ def _recovery_turn(
     retry_agent = _construct_cron_agent(
         AIAgent, job, recovery_cfg, replace(setup, max_iterations=turns), workdir=scope.workdir,
         session_id=session_id, session_db=session_db)
+    gate = recovery.install_gate(retry_agent, rs)
     try:
         result = _run_agent_with_watchdog(
             retry_agent, recovery.prompt(prompt, error_text), job, job_id, job_name, scope.task_id,
@@ -2657,6 +2672,11 @@ def _recovery_turn(
     except Exception as second_error:
         logger.warning("Job '%s': recovery turn failed too (%s: %s)", job_id, type(second_error).__name__,
                        str(second_error)[:300])
+        return retry_agent, None, ""
+    if gate.refused:
+        # The job turned out to need tools a retry may not use: its answer is not delivered.
+        logger.warning("Job '%s': recovery turn discarded, it was refused %s", job_id,
+                       ", ".join(sorted(set(gate.refused))))
         return retry_agent, None, ""
     job.pop(recovery.FLAG, None)  # it worked: nothing to report as a failure
     if (final_response.strip() and not _is_cron_silence_response(final_response)
@@ -2966,16 +2986,13 @@ def _plain_failure_delivery(job: dict, technical: str, err: str, *, blocked_conf
                             agent_declared: bool) -> str:
     """With ``cron.recovery`` on for this profile, the failure text for the job's own lane is plain
     language (cron/recovery.py): no commands, ids or raw errors. The operator notice (*technical*, with its
-    ``hermes cron ...`` commands) goes to the log here and, when ``cron.recovery.technical_notice`` names a
-    target, there (:func:`_send_recovery_technical_notice`). Off, or on any error: *technical* unchanged."""
+    ``hermes cron ...`` commands) goes to the log only. Off, or on any error: *technical* unchanged."""
     try:
         from cron import recovery
         rs = recovery.settings(load_config())
         if not rs.enabled:
             return technical
         flagged = recovery.flagged(job) or {}
-        job[recovery.FLAG] = {"tried": bool(flagged.get("tried")), "technical_notice": rs.technical_notice}
-        job["_recovery_technical_notice"] = technical
         logger.warning("Job '%s' operator notice: %s", job["id"], technical)
         cause = None
         if blocked_config:
@@ -3105,7 +3122,7 @@ def _save_compose_deliver(
     ) = _compose_run_delivery(
         job, success=d.success, error=d.error, final_response=final_response,
         output_file=output_file, agent_declared=d.agent_declared)
-    _send_recovery_technical_notice(job, fence, adapters=adapters, loop=loop)
+    job.pop("_recovery", None)  # cron/recovery.py's run flag never outlives the fire
     # Whitespace-only == empty: skip delivery; the guard below marks it a soft failure.
     d.should_deliver = bool(deliver_content.strip()) and not _silent_alert
     if d.should_deliver and not d.success and job.get("_model_unreachable"):
@@ -3180,28 +3197,6 @@ def _save_compose_deliver(
         logger.error("Delivery failed for job %s: %s", job["id"], de)
 
 
-def _send_recovery_technical_notice(job: dict, fence: _FireOwnership, *, adapters, loop) -> None:
-    """With ``cron.recovery.technical_notice`` naming a target, send the operator notice (the one with CLI
-    commands) there, best-effort; the default ``log`` already has it. The run flags never outlive the fire."""
-    from cron import recovery
-    flagged = job.pop(recovery.FLAG, None)
-    text = job.pop("_recovery_technical_notice", None)
-    target = str((flagged or {}).get("technical_notice") or "log") if isinstance(flagged, dict) else "log"
-    if not text or target.lower() == "log" or fence.lost():
-        return
-    try:
-        with fence.side_effect_fence() as owns:
-            if not owns:
-                return
-            routed = {k: v for k, v in job.items() if k != "execution_id"}
-            routed.update(deliver=target, failure_deliver=target)
-            error = _deliver_result(routed, text, adapters=adapters, loop=loop, for_failure=True)
-        if error:
-            logger.warning("Job '%s': operator notice not delivered: %s", job["id"], error)
-    except Exception as exc:  # never breaks the job's own delivery
-        logger.warning("Job '%s': operator notice not delivered (%s)", job["id"], type(exc).__name__)
-
-
 def _deliver_crash_failure(
     job: dict, err_text: str, *, adapters, loop,
 ) -> tuple[Optional[str], str]:
@@ -3233,8 +3228,7 @@ def _deliver_crash_failure(
         and normalized_deliver == "origin"
         and not _resolve_delivery_targets(job, for_failure=True)
     )
-    for _flag in ("_recovery", "_recovery_technical_notice"):  # run flags never outlive the fire
-        job.pop(_flag, None)
+    job.pop("_recovery", None)  # cron/recovery.py's run flag never outlives the fire
     delivery_outcome = _classify_delivery_outcome(
         delivery_error=delivery_error, should_deliver=True, unresolved_origin=unresolved_origin,
         normalized_deliver=normalized_deliver, incident_acked=False, success=False,

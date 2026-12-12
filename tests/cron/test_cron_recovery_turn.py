@@ -1,17 +1,22 @@
-"""One bounded recovery turn after a failed cron run (cron/recovery.py; ``cron.recovery`` in config.yaml).
+"""One bounded, read-only recovery turn after a failed cron run (cron/recovery.py; ``cron.recovery`` in config.yaml).
 
 Replays the 2026-12-11 failure class (the provider rejects an image in the request: a retry that works around
-the image can succeed) and one failure a retry cannot fix (a refused sign-in)."""
+the image can succeed) and one failure a retry cannot fix (a refused sign-in). The retry is restricted: its
+tool calls pass a read-only gate at the dispatch seam, a job that needs acting tools gets no retry, and no
+retry starts while the failed worker is still running."""
 
 from __future__ import annotations
 
+import concurrent.futures
+import json
 import logging
-from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
 
 import cron.scheduler as s
+from agent import tool_executor
+from agent.tool_guardrails import ToolCallGuardrailController
 from cron import recovery
 
 IMAGE_ERROR = ("Error code: 400 - {'error': {'message': \"Invalid 'input[3].content[1].image_url'. Expected a "
@@ -21,14 +26,28 @@ ON = {"cron": {"recovery": {"enabled": True, "max_seconds": 120, "max_turns": 6}
 JOB_PROMPT = "Post this morning's cooking plan"
 
 
+def _call(name):
+    return {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "function": {"name": name,
+                                                                                         "arguments": "{}"}}]}
+
+
 class _Agent:
-    def __init__(self, name):
+    def __init__(self, name, called=()):
         self.name = name
+        self._session_messages = [{"role": "user", "content": JOB_PROMPT}, *(_call(n) for n in called)]
+
+
+def _finished_worker():
+    future = concurrent.futures.Future()
+    future.set_exception(RuntimeError("the first attempt failed"))
+    return {"future": future}
 
 
 @pytest.fixture
 def run(monkeypatch):
-    """The seams ``_recovery_turn`` drives, faked: agent construction, the watchdog run, teardown."""
+    """The seams ``_recovery_turn`` drives, faked: agent construction, the watchdog run, teardown. A retry's
+    answer may be ``(text, [tool names the retry tries to call])``: each call goes through the retry agent's
+    installed gate, as the dispatch seam does."""
     state = SimpleNamespace(built=[], runs=[], torn_down=[], answers=[])
 
     def construct(AIAgent, job, cfg, setup, *, workdir, session_id, session_db):
@@ -41,6 +60,10 @@ def run(monkeypatch):
         answer = state.answers.pop(0)
         if isinstance(answer, Exception):
             raise answer
+        if isinstance(answer, tuple):
+            answer, calls = answer
+            for name in calls:
+                agent._tool_call_policy(name, {})
         return {"final_response": answer, "completed": True}
 
     monkeypatch.setattr(s, "_construct_cron_agent", construct)
@@ -49,13 +72,14 @@ def run(monkeypatch):
     return state
 
 
-def _turn(error, cfg, job=None, cancel_event=None, max_iterations=90):
+def _turn(error, cfg, job=None, cancel_event=None, max_iterations=90, first=None, runtime=None, worker=None):
     job = {"id": "j1", "name": "cooking plan"} if job is None else job
-    first = _Agent("first")
-    setup = s._CronAgentSetup(model="m", runtime={}, max_iterations=max_iterations)
+    first = _Agent("first") if first is None else first
+    setup = s._CronAgentSetup(model="m", runtime={} if runtime is None else runtime, max_iterations=max_iterations)
     scope = SimpleNamespace(workdir=None, task_id="task-1")
     out = s._recovery_turn(RuntimeError(error), first, object, job, "j1", "cooking plan", cfg, setup, scope,
-                           JOB_PROMPT, "cron_j1_x", None, cancel_event, {})
+                           JOB_PROMPT, "cron_j1_x", None, cancel_event,
+                           _finished_worker() if worker is None else worker)
     return job, first, out
 
 
@@ -64,18 +88,22 @@ def _turn(error, cfg, job=None, cancel_event=None, max_iterations=90):
 
 def test_a_failed_run_gets_one_capped_retry_and_its_answer_is_delivered_with_one_line(run, caplog):
     caplog.set_level(logging.INFO)
-    run.answers.append("Tonight: lentil soup. (One photo could not be read, so I left it out.)")
-    job, first, (agent, result, final) = _turn(IMAGE_ERROR, ON)
+    run.answers.append(("Tonight: lentil soup. (One photo could not be read, so I left it out.)",
+                        ["read_file", "web_search"]))
+    job, first, (agent, _result, final) = _turn(IMAGE_ERROR, ON, first=_Agent("first", called=["read_file"]))
     assert run.torn_down == [first] and agent is run.built[0].agent  # the failed agent is released first
     assert len(run.runs) == 1  # exactly one retry
     assert final == ("Tonight: lentil soup. (One photo could not be read, so I left it out.)\n\n"
                      "(The first attempt failed; this is from one automatic retry.)")
     assert final.count("\n\n(") == 1 and "hermes cron" not in final
     assert recovery.FLAG not in job  # recovered: nothing is reported as a failure
-    # The retry sees the job as written, the error, and its limits.
+    # The retry sees the job as written, the error, and that it is read-only.
     prompt = run.runs[0].prompt
     assert prompt.startswith(JOB_PROMPT) and "must be valid base64" in prompt
-    assert "do not create, edit, pause or remove scheduled jobs" in prompt and "do not send messages" in prompt
+    assert "This attempt is read-only" in prompt and "sending messages are refused" in prompt
+    # ... and the gate is on the retry agent, not on the failed one.
+    assert isinstance(agent._tool_call_policy, recovery.ReadOnlyGate) and agent._tool_call_policy.refused == []
+    assert not hasattr(first, "_tool_call_policy")
 
 
 def test_the_retry_is_capped_in_turns_and_time_and_never_gets_the_cronjob_toolset(run):
@@ -105,14 +133,179 @@ def test_a_silent_or_failure_marked_retry_answer_gets_no_note(run):
 
 def test_when_the_retry_fails_too_the_first_error_stands_and_the_notice_is_plain(run):
     run.answers.append(RuntimeError("Error code: 500 - upstream exploded"))
-    job, first, (agent, result, final) = _turn(IMAGE_ERROR, ON)
+    job, _first, (agent, result, final) = _turn(IMAGE_ERROR, ON)
     assert result is None and final == "" and agent is run.built[0].agent  # handed back for the run's teardown
     assert len(run.runs) == 1  # never a second retry
-    assert job[recovery.FLAG] == {"tried": True, "technical_notice": "log"}
+    assert job[recovery.FLAG] == {"tried": True}
     notice = recovery.plain_notice("cooking plan", f"RuntimeError: {IMAGE_ERROR}", tried=True)
-    assert notice == ("⚠️ 'cooking plan' did not run: the model service could not read an image. I tried once "
-                      "more with a workaround and that failed too. Nothing was posted. Please take a look when "
-                      "you can; the details are in the run log.")
+    assert notice == ("⚠️ 'cooking plan' failed: the model service could not read an image. I tried once more "
+                      "with a workaround and that failed too. The scheduled post did not go out. Please take a "
+                      "look when you can; the details are in the run log.")
+    assert "Nothing was posted" not in notice  # a failed run may already have acted
+
+
+# -- restricted recovery: read-only at dispatch ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("tool", [
+    "terminal", "process_manage", "execute_code", "write_file", "patch", "memory", "skill_manage",
+    "delegate_task", "send_message", "cronjob_manage", "cronjob", "browser_click", "manage_connections",
+    "tool_call", "text_to_speech", "some_plugin_write_tool", "mcp_filesystem_write_file", "hindsight_retain",
+])
+def test_the_gate_refuses_acting_and_unknown_tools(tool):
+    gate = recovery.ReadOnlyGate()
+    message = gate(tool, {"x": 1})
+    assert message and "read-only recovery attempt" in message and tool in message
+    assert gate.refused == [tool]
+
+
+def test_the_gate_lets_read_tools_through_and_the_profile_can_name_more():
+    gate = recovery.ReadOnlyGate()
+    for tool in ("read_file", "search_files", "web_search", "web_extract", "vision_analyze", "session_search",
+                 "skill_view", "skills_list"):
+        assert gate(tool, {}) is None
+    assert gate("hindsight_recall", {}) and gate.refused == ["hindsight_recall"]
+    cfg = {"cron": {"recovery": {"enabled": True, "read_tools": ["hindsight_recall", " ", 7]}}}
+    wider = recovery.ReadOnlyGate(recovery.settings(cfg).read_tools)
+    assert wider("hindsight_recall", {}) is None and wider("hindsight_retain", {}) and wider("terminal", {})
+
+
+def _dispatch(monkeypatch, agent, tool, args=None):
+    """One call through the executor's real dispatch seam; returns (result, whether the tool body ran)."""
+    ran, posted = [], []
+    monkeypatch.setattr(tool_executor, "_pre_tool_block", lambda agent, ref: (None, ref.args))
+    monkeypatch.setattr(tool_executor, "_begin_tool_execution", lambda agent, ref, display_index: None)
+    monkeypatch.setattr(tool_executor, "_emit_terminal_post_tool_call", lambda agent, **kw: posted.append(kw))
+    args = {} if args is None else args
+    state = tool_executor._ManagedToolResult(result=None, args=args, middleware_trace=[], blocked=False,
+                                             dispatched=True)
+    result = tool_executor._dispatch_authorized_once(
+        agent, state, tool_executor._ToolCallRef(tool, args, "task-1", "call-1", []),
+        execute=lambda final_args: ran.append(final_args) or '{"ok": true}', scope_block=None,
+        display_index=None, begin_execution=None, authorization_gate=None)
+    return result, bool(ran), state, posted
+
+
+def _loop_agent():
+    return SimpleNamespace(session_id="cron_j1_x", _tool_guardrails=ToolCallGuardrailController(),
+                           _touch_activity=lambda *_a, **_kw: None, tool_progress_callback=None,
+                           _turns_since_memory=0, _iters_since_skill=0)
+
+
+@pytest.mark.parametrize("tool, args", [
+    ("terminal", {"command": "hermes cron edit j1 --prompt x"}),
+    ("write_file", {"path": "config.yaml", "content": "x"}),
+    ("patch", {"path": "config.yaml"}),
+    ("send_message", {"target": "slack:C1", "message": "hi"}),
+    ("cronjob_manage", {"action": "update"}),
+    ("delegate_task", {"goal": "do it for me"}),
+    ("memory", {"action": "add", "content": "x"}),
+    ("some_plugin_write_tool", {}),
+])
+def test_at_the_dispatch_seam_a_gated_agents_acting_call_never_runs(monkeypatch, tool, args):
+    agent = _loop_agent()
+    gate = recovery.install_gate(agent, recovery.Settings(enabled=True))
+    result, ran, state, posted = _dispatch(monkeypatch, agent, tool, args)
+    assert ran is False and state.blocked is True and gate.refused == [tool]
+    assert "read-only recovery attempt" in json.loads(result)["error"]
+    assert posted[0]["status"] == "blocked" and posted[0]["error_type"] == "tool_policy_block"
+
+
+def test_at_the_dispatch_seam_a_read_call_runs_and_an_agent_without_a_policy_is_untouched(monkeypatch):
+    gated = _loop_agent()
+    recovery.install_gate(gated, recovery.Settings(enabled=True))
+    result, ran, state, _posted = _dispatch(monkeypatch, gated, "read_file", {"path": "notes.md"})
+    assert ran is True and state.blocked is False and result == '{"ok": true}'
+    # No policy on the instance (every agent but a recovery retry): the same acting call runs as before.
+    result, ran, state, _posted = _dispatch(monkeypatch, _loop_agent(), "terminal", {"command": "true"})
+    assert ran is True and state.blocked is False
+
+
+def test_a_policy_that_raises_refuses_the_call(monkeypatch):
+    agent = _loop_agent()
+
+    def broken(name, args):
+        raise ValueError("boom")
+
+    agent._tool_call_policy = broken
+    result, ran, state, _posted = _dispatch(monkeypatch, agent, "read_file", {"path": "notes.md"})
+    assert ran is False and state.blocked is True and "could not be evaluated" in json.loads(result)["error"]
+
+
+def test_a_retry_that_was_refused_a_tool_is_not_delivered(run, caplog):
+    caplog.set_level(logging.WARNING)
+    run.answers.append(("Done, I rewrote the plan file.", ["read_file", "write_file", "terminal"]))
+    job, _first, (agent, result, final) = _turn(IMAGE_ERROR, ON)
+    assert result is None and final == "" and agent is run.built[0].agent
+    assert job[recovery.FLAG] == {"tried": True}
+    assert any("recovery turn discarded" in r.getMessage() and "terminal, write_file" in r.getMessage()
+               for r in caplog.records)
+
+
+# -- restricted recovery: jobs that need acting tools, runtimes outside dispatch, an unsettled worker ------------
+
+
+def test_a_job_whose_toolsets_name_an_acting_toolset_gets_no_retry(run, caplog):
+    caplog.set_level(logging.INFO)
+    job = {"id": "j1", "name": "nightly sync", "enabled_toolsets": ["web", "terminal", "file"]}
+    job, _first, out = _turn(IMAGE_ERROR, ON, job=job)
+    assert out is None and run.built == [] and run.runs == [] and run.torn_down == []
+    assert job[recovery.FLAG] == {"tried": False}
+    assert any("no recovery turn (the job's toolsets include terminal)" in r.getMessage() for r in caplog.records)
+    # A read-type list is fine.
+    run.answers.append("done")
+    _job, _first, out = _turn(IMAGE_ERROR, ON, job={"id": "j1", "name": "brief", "enabled_toolsets": ["web", "file"]})
+    assert out is not None and len(run.runs) == 1
+
+
+@pytest.mark.parametrize("called", [["read_file", "terminal"], ["write_file"], ["send_message"], ["memory"]])
+def test_a_failed_attempt_that_had_already_used_an_acting_tool_gets_no_retry(run, caplog, called):
+    caplog.set_level(logging.INFO)
+    job, _first, out = _turn(IMAGE_ERROR, ON, first=_Agent("first", called=called))
+    assert out is None and run.runs == [] and job[recovery.FLAG] == {"tried": False}
+    assert any("the failed attempt had already called" in r.getMessage() for r in caplog.records)
+
+
+def test_an_unreadable_transcript_counts_as_may_have_acted(run):
+    first = _Agent("first")
+    first._session_messages = None
+    job, _first, out = _turn(IMAGE_ERROR, ON, first=first)
+    assert out is None and run.runs == [] and job[recovery.FLAG] == {"tried": False}
+
+
+@pytest.mark.parametrize("runtime", [
+    {"command": "codex-acp"}, {"api_mode": "codex_app_server"}, None,
+])
+def test_a_runtime_that_runs_tools_itself_gets_no_retry(run, runtime):
+    setup_runtime = runtime if runtime is not None else "not-a-dict"
+    job, _first, out = _turn(IMAGE_ERROR, ON, runtime=setup_runtime)
+    assert out is None and run.runs == [] and job[recovery.FLAG] == {"tried": False}
+
+
+def test_no_retry_while_the_failed_worker_is_still_running(run, monkeypatch, caplog):
+    caplog.set_level(logging.INFO)
+    monkeypatch.setattr(recovery, "SETTLE_SECONDS", 0.05)
+    running = concurrent.futures.Future()
+    running.set_running_or_notify_cancel()
+    job, _first, out = _turn(IMAGE_ERROR, ON, worker={"future": running})
+    assert out is None and run.built == [] and run.runs == [] and job[recovery.FLAG] == {"tried": False}
+    assert any("worker has not stopped" in r.getMessage() for r in caplog.records)
+    # No recorded worker is not proof that it stopped.
+    job, _first, out = _turn(IMAGE_ERROR, ON, worker={})
+    assert out is None and run.runs == []
+
+
+def test_a_worker_that_finishes_within_the_wait_is_settled():
+    done = concurrent.futures.Future()
+    done.set_result({})
+    assert recovery.worker_settled({"future": done}) is True
+    cancelled = concurrent.futures.Future()
+    cancelled.cancel()
+    assert recovery.worker_settled({"future": cancelled}) is True
+    running = concurrent.futures.Future()
+    running.set_running_or_notify_cancel()
+    assert recovery.worker_settled({"future": running}, seconds=0.01) is False
+    assert recovery.worker_settled(None) is False and recovery.worker_settled({"future": object()}) is False
 
 
 # -- a failure a retry cannot fix --------------------------------------------------------------------------------
@@ -121,11 +314,11 @@ def test_when_the_retry_fails_too_the_first_error_stands_and_the_notice_is_plain
 def test_a_refused_sign_in_gets_no_retry_and_says_what_is_needed(run):
     job, _first, out = _turn(AUTH_ERROR, ON)
     assert out is None and run.built == [] and run.runs == [] and run.torn_down == []
-    assert job[recovery.FLAG] == {"tried": False, "technical_notice": "log"}
+    assert job[recovery.FLAG] == {"tried": False}
     notice = recovery.plain_notice("cooking plan", f"RuntimeError: {AUTH_ERROR}", tried=False)
-    assert notice == ("⚠️ 'cooking plan' did not run: the model service refused the sign-in. I did not retry, "
-                      "because trying again cannot fix this. Nothing was posted. Please sign the model service "
-                      "in again.")
+    assert notice == ("⚠️ 'cooking plan' failed: the model service refused the sign-in. I did not retry, "
+                      "because trying again cannot fix this. The scheduled post did not go out. Please sign the "
+                      "model service in again.")
 
 
 @pytest.mark.parametrize("error", [
@@ -152,7 +345,7 @@ def test_off_by_default_nothing_changes(run):
         assert out is None and run.runs == [] and recovery.FLAG not in job
 
 
-# -- the notice: plain language in the job's lane, commands only for the operator --------------------------------
+# -- the notice: plain language in the job's lane, commands only in the log --------------------------------------
 
 
 @pytest.fixture
@@ -168,20 +361,29 @@ def compose(monkeypatch):
     return _compose
 
 
-BANNED_IN_A_HOUSEHOLD_CHANNEL = ("hermes cron", "j1", "Error code", "base64", "RuntimeError", "`")
+BANNED_IN_A_HOUSEHOLD_CHANNEL = ("hermes cron", "j1", "Error code", "base64", "RuntimeError", "`",
+                                 "Nothing was posted")
 
 
 def test_with_recovery_on_the_jobs_lane_gets_no_commands_and_the_operator_notice_goes_to_the_log(compose, caplog):
     caplog.set_level(logging.WARNING)
-    job = {"id": "j1", "name": "cooking plan", recovery.FLAG: {"tried": True, "technical_notice": "log"}}
+    job = {"id": "j1", "name": "cooking plan", recovery.FLAG: {"tried": True}}
     text = compose(job, f"RuntimeError: {IMAGE_ERROR}")
-    assert text.startswith("⚠️ 'cooking plan' did not run: the model service could not read an image. I tried "
-                           "once more with a workaround and that failed too.")
+    assert text.startswith("⚠️ 'cooking plan' failed: the model service could not read an image. I tried once "
+                           "more with a workaround and that failed too. The scheduled post did not go out.")
     for banned in BANNED_IN_A_HOUSEHOLD_CHANNEL:
         assert banned not in text, banned
-    assert "hermes cron runs j1" in job["_recovery_technical_notice"]
+    # The operator notice is log-only: nothing else is stamped on the job for a second send.
+    assert set(job) == {"id", "name", recovery.FLAG}
     assert any("operator notice" in r.getMessage() and "hermes cron runs j1" in r.getMessage()
                for r in caplog.records)
+
+
+def test_there_is_no_second_send_route_for_the_operator_notice():
+    assert not hasattr(s, "_send_recovery_technical_notice")
+    assert not hasattr(recovery.Settings(), "technical_notice")
+    ignored = {"cron": {"recovery": {"enabled": True, "technical_notice": "slack:COPS"}}}
+    assert recovery.settings(ignored) == recovery.Settings(enabled=True)
 
 
 def test_failures_that_never_reached_a_retry_are_plain_too(compose):
@@ -189,11 +391,11 @@ def test_failures_that_never_reached_a_retry_are_plain_too(compose):
     none of them puts a command in the job's lane."""
     blocked = compose({"id": "j1", "name": "cooking plan"},
                       f"{s.BLOCKED_CONFIG_MARKER} model 'x' has no credentials")
-    assert blocked == ("⚠️ 'cooking plan' did not run: its setup needs attention before it can run. I did not "
-                       "retry. Nothing was posted. Please take a look when you can; the details are in the run "
-                       "log.")
+    assert blocked == ("⚠️ 'cooking plan' failed: its setup needs attention before it can run. I did not "
+                       "retry. The scheduled post did not go out. Please take a look when you can; the details "
+                       "are in the run log.")
     declared = compose({"id": "j1", "name": "cooking plan"}, "the recipe site was down", agent_declared=True)
-    assert declared.startswith("⚠️ 'cooking plan' did not run: I could not complete it. I did not retry.")
+    assert declared.startswith("⚠️ 'cooking plan' failed: I could not complete it. I did not retry.")
     sign_in = compose({"id": "j1", "name": "cooking plan", recovery.FLAG: {"tried": False}},
                       f"RuntimeError: {AUTH_ERROR}")
     assert "I did not retry, because trying again cannot fix this." in sign_in and "sign" in sign_in
@@ -208,50 +410,10 @@ def test_without_recovery_the_failure_notice_is_unchanged(compose):
     assert "hermes cron runs j1" in text and job == {"id": "j1", "name": "cooking plan"}
 
 
-class _Fence:
-    def __init__(self, lost=False):
-        self._lost = lost
-
-    def lost(self):
-        return self._lost
-
-    @contextmanager
-    def side_effect_fence(self):
-        yield not self._lost
-
-
-def test_the_operator_notice_goes_to_its_configured_target_and_the_flags_never_outlive_the_fire(monkeypatch):
-    sent = []
-    monkeypatch.setattr(s, "_deliver_result",
-                        lambda job, text, **kw: sent.append((job["deliver"], job.get("failure_deliver"), text,
-                                                             "execution_id" in job, kw["for_failure"])))
-    job = {"id": "j1", "deliver": "slack:CFAMILY", "execution_id": "e1", "_recovery_technical_notice": "TECH",
-           recovery.FLAG: {"tried": True, "technical_notice": "slack:COPS"}}
-    s._send_recovery_technical_notice(job, _Fence(), adapters={}, loop=None)
-    assert sent == [("slack:COPS", "slack:COPS", "TECH", False, True)]
-    assert job == {"id": "j1", "deliver": "slack:CFAMILY", "execution_id": "e1"}
-
-
-@pytest.mark.parametrize("flag, fence", [
-    ({"tried": True, "technical_notice": "log"}, _Fence()),
-    ({"tried": True, "technical_notice": "slack:COPS"}, _Fence(lost=True)),
-    (None, _Fence()),
-])
-def test_the_operator_notice_is_not_sent_to_the_log_target_after_a_lost_claim_or_without_a_flag(monkeypatch, flag,
-                                                                                                fence):
-    sent = []
-    monkeypatch.setattr(s, "_deliver_result", lambda *a, **kw: sent.append(a))
-    job = {"id": "j1", "_recovery_technical_notice": "TECH"}
-    if flag is not None:
-        job[recovery.FLAG] = flag
-    s._send_recovery_technical_notice(job, fence, adapters={}, loop=None)
-    assert sent == [] and job == {"id": "j1"}
-
-
 # -- through the real run: first agent fails on the image, a fresh agent answers ---------------------------------
 
 
-def _real_run(tmp_path, monkeypatch, config_text, outcomes):
+def _real_run(tmp_path, monkeypatch, config_text, outcomes, first_calls=()):
     """``run_job`` under the production owner seam with a fake model: each built agent takes the next outcome
     (a failed-turn result, or an answer). Returns (the run's tuple, the job dict, the agents' kwargs/prompts)."""
     from unittest.mock import MagicMock, patch
@@ -264,6 +426,7 @@ def _real_run(tmp_path, monkeypatch, config_text, outcomes):
     class FakeAgent:
         def __init__(self, *args, **kwargs):
             self.kwargs, self.prompts = kwargs, []
+            self._session_messages = [] if built else [_call(name) for name in first_calls]
             built.append(self)
 
         def run_conversation(self, prompt, *args, **kwargs):
@@ -290,7 +453,7 @@ FAILED_ON_THE_IMAGE = {"final_response": "", "failed": True, "completed": False,
 RECOVERY_ON = "model: test-model\ncron:\n  recovery:\n    enabled: true\n    max_turns: 4\n"
 
 
-def test_the_real_run_recovers_from_the_rejected_image_with_a_fresh_capped_agent(tmp_path, monkeypatch):
+def test_the_real_run_recovers_from_the_rejected_image_with_a_fresh_capped_gated_agent(tmp_path, monkeypatch):
     (success, output, final, error), _job, built = _real_run(
         tmp_path, monkeypatch, RECOVERY_ON, [dict(FAILED_ON_THE_IMAGE), "Tonight: lentil soup."])
     assert (success, error) == (True, None)
@@ -301,6 +464,16 @@ def test_the_real_run_recovers_from_the_rejected_image_with_a_fresh_capped_agent
     assert "must be valid base64" in retry.prompts[0] and "must be valid base64" not in first.prompts[0]
     assert retry.kwargs["max_iterations"] == 4
     assert "cronjob" in retry.kwargs["disabled_toolsets"] and "messaging" in retry.kwargs["disabled_toolsets"]
+    # The real worker had finished before the retry was built, and the retry carries the gate.
+    assert isinstance(retry.__dict__["_tool_call_policy"], recovery.ReadOnlyGate)
+    assert "_tool_call_policy" not in first.__dict__
+
+
+def test_the_real_run_gives_no_retry_when_the_first_attempt_had_already_acted(tmp_path, monkeypatch):
+    (success, _output, final, error), _job, built = _real_run(
+        tmp_path, monkeypatch, RECOVERY_ON, [dict(FAILED_ON_THE_IMAGE)], first_calls=["terminal"])
+    assert success is False and final == "" and len(built) == 1
+    assert "must be valid base64" in error
 
 
 def test_the_real_run_reports_the_first_error_when_the_retry_fails_too(tmp_path, monkeypatch):
@@ -323,10 +496,12 @@ def test_the_real_run_without_the_setting_fails_once_as_before(tmp_path, monkeyp
 
 def test_settings_read_the_profile_config_and_fall_back_to_defaults():
     assert recovery.settings({}) == recovery.Settings()
-    assert recovery.settings(ON) == recovery.Settings(True, 120.0, 6, "log")
+    assert recovery.settings(ON) == recovery.Settings(True, 120.0, 6, ())
     odd = {"cron": {"recovery": {"enabled": True, "max_seconds": -5, "max_turns": True,
-                                 "technical_notice": " slack:COPS "}}}
-    assert recovery.settings(odd) == recovery.Settings(True, 300.0, 15, "slack:COPS")
+                                 "read_tools": "hindsight_recall"}}}
+    assert recovery.settings(odd) == recovery.Settings(True, 300.0, 15, ())
+    named = {"cron": {"recovery": {"enabled": True, "read_tools": ["b_recall", "a_recall", "b_recall"]}}}
+    assert recovery.settings(named).read_tools == ("a_recall", "b_recall")
 
 
 def test_the_deadline_is_set_by_time_or_by_the_callers_own_cancel():
