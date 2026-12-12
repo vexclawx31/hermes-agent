@@ -2640,13 +2640,15 @@ def _recovery_turn(
         return None
     # The retry is read-only and enforced at Hermes' tool dispatch: not for a runtime that runs tools itself,
     # not for a job that needs acting tools (or had already used one), not beside a worker still running.
+    # Order matters: the failed attempt's tool history is read only AFTER its worker has finished, so a call
+    # it makes while we wait is seen.
     refusal = None
     if recovery.external_runtime(setup.runtime):
         refusal = "the model runtime runs tools outside Hermes' dispatch"
+    elif not recovery.worker_settled(worker_state):
+        refusal = "the failed attempt's worker has not stopped"
     else:
         refusal = recovery.needs_acting_tools(job, agent, rs)
-    if refusal is None and not recovery.worker_settled(worker_state):
-        refusal = "the failed attempt's worker has not stopped"
     if refusal is not None:
         recovery.flag(job, tried=False)
         logger.info("Job '%s': no recovery turn (%s)", job_id, refusal)
@@ -2660,9 +2662,12 @@ def _recovery_turn(
     turns = min(limit, rs.max_turns) if isinstance(limit, int) and limit > 0 else rs.max_turns
     # Never the cronjob toolset in a recovery turn, whatever cron.allow_agent_scheduling says.
     recovery_cfg = dict(cfg, cron=dict(cfg.get("cron") or {}, allow_agent_scheduling=False))
+    # No fallback models either: the retry stays on the one runtime checked above, so it cannot move to a
+    # runtime that runs tools outside the gate.
     retry_agent = _construct_cron_agent(
-        AIAgent, job, recovery_cfg, replace(setup, max_iterations=turns), workdir=scope.workdir,
-        session_id=session_id, session_db=session_db)
+        AIAgent, job, recovery_cfg, replace(setup, max_iterations=turns, fallback_model=None),
+        workdir=scope.workdir, session_id=session_id, session_db=session_db)
+    recovery.pin_runtime(retry_agent)
     gate = recovery.install_gate(retry_agent, rs)
     try:
         result = _run_agent_with_watchdog(

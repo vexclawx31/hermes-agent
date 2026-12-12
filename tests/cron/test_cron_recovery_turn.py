@@ -72,10 +72,12 @@ def run(monkeypatch):
     return state
 
 
-def _turn(error, cfg, job=None, cancel_event=None, max_iterations=90, first=None, runtime=None, worker=None):
+def _turn(error, cfg, job=None, cancel_event=None, max_iterations=90, first=None, runtime=None, worker=None,
+          fallback_model=None):
     job = {"id": "j1", "name": "cooking plan"} if job is None else job
     first = _Agent("first") if first is None else first
-    setup = s._CronAgentSetup(model="m", runtime={} if runtime is None else runtime, max_iterations=max_iterations)
+    setup = s._CronAgentSetup(model="m", runtime={} if runtime is None else runtime, max_iterations=max_iterations,
+                              fallback_model=fallback_model)
     scope = SimpleNamespace(workdir=None, task_id="task-1")
     out = s._recovery_turn(RuntimeError(error), first, object, job, "j1", "cooking plan", cfg, setup, scope,
                            JOB_PROMPT, "cron_j1_x", None, cancel_event,
@@ -295,6 +297,54 @@ def test_no_retry_while_the_failed_worker_is_still_running(run, monkeypatch, cap
     assert out is None and run.runs == []
 
 
+def test_an_acting_call_made_while_the_worker_is_still_finishing_is_seen(run, monkeypatch, caplog):
+    """The failed attempt's history is read only after its worker has finished: a worker that is still running
+    when the failure surfaces, calls an acting tool, and then finishes inside the wait gets no retry."""
+    import threading
+
+    caplog.set_level(logging.INFO)
+    first = _Agent("first", called=["read_file"])
+    running = concurrent.futures.Future()
+    running.set_running_or_notify_cancel()
+    waiting = threading.Event()
+    real_wait = concurrent.futures.wait
+
+    def wait(futures, timeout=None):
+        waiting.set()
+        return real_wait(futures, timeout=timeout)
+
+    def late_worker():
+        assert waiting.wait(5)  # the scheduler is now waiting for this worker
+        first._session_messages.append(_call("terminal"))
+        running.set_exception(RuntimeError("stopped late"))
+
+    monkeypatch.setattr(recovery.concurrent.futures, "wait", wait)
+    thread = threading.Thread(target=late_worker)
+    thread.start()
+    try:
+        job, _first, out = _turn(IMAGE_ERROR, ON, first=first, worker={"future": running})
+    finally:
+        thread.join(5)
+    assert running.done() and out is None and run.built == [] and run.runs == []
+    assert job[recovery.FLAG] == {"tried": False}
+    assert any("the failed attempt had already called terminal" in r.getMessage() for r in caplog.records)
+
+
+def test_the_retry_has_no_fallback_models_so_it_cannot_move_to_another_runtime(run):
+    run.answers.append("done")
+    chain = [{"provider": "codex", "model": "x", "api_mode": "codex_app_server"}]
+    _turn(IMAGE_ERROR, ON, fallback_model=chain)
+    assert run.built[0].setup.fallback_model is None  # the retry agent is built without the job's chain
+    assert chain == [{"provider": "codex", "model": "x", "api_mode": "codex_app_server"}]  # the job's is untouched
+    # ... and a chain that reaches the agent some other way is emptied before the retry runs.
+    agent = SimpleNamespace(_fallback_chain=list(chain), _fallback_model=chain[0], _fallback_index=0)
+    recovery.pin_runtime(agent)
+    assert agent._fallback_chain == [] and agent._fallback_model is None
+    bare = SimpleNamespace()
+    recovery.pin_runtime(bare)
+    assert not hasattr(bare, "_fallback_chain")
+
+
 def test_a_worker_that_finishes_within_the_wait_is_settled():
     done = concurrent.futures.Future()
     done.set_result({})
@@ -464,8 +514,9 @@ def test_the_real_run_recovers_from_the_rejected_image_with_a_fresh_capped_gated
     assert "must be valid base64" in retry.prompts[0] and "must be valid base64" not in first.prompts[0]
     assert retry.kwargs["max_iterations"] == 4
     assert "cronjob" in retry.kwargs["disabled_toolsets"] and "messaging" in retry.kwargs["disabled_toolsets"]
-    # The real worker had finished before the retry was built, and the retry carries the gate.
+    # The real worker had finished before the retry was built; the retry carries the gate and no fallback.
     assert isinstance(retry.__dict__["_tool_call_policy"], recovery.ReadOnlyGate)
+    assert retry.kwargs["fallback_model"] is None
     assert "_tool_call_policy" not in first.__dict__
 
 

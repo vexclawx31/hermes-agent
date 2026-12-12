@@ -20,8 +20,10 @@ the job once more with the error in front of it (:func:`prompt`), under both cap
   needs tools a retry may not use, so it gets the plain notice instead.
 * A job that needs acting tools gets no retry at all (:func:`needs_acting_tools`): its own toolset list names
   one, or the failed attempt had already called one (it may have acted; replaying could repeat that).
-* No retry while the failed worker is still running (:func:`worker_settled`), or when the model runtime
-  executes tools outside Hermes' dispatch (:func:`external_runtime`), where the gate cannot be enforced.
+* No retry while the failed worker is still running (:func:`worker_settled`; its tool history is read only
+  after it has finished), or when the model runtime executes tools outside Hermes' dispatch
+  (:func:`external_runtime`), where the gate cannot be enforced. The retry has no fallback models, so it
+  cannot move to such a runtime mid-turn.
 
 A failure a retry cannot fix (sign-in, billing, a blocked or missing model, a policy block, a stopped run,
 the unreachable-model and quota-hold cases that have their own handling) gets no turn either.
@@ -189,6 +191,14 @@ def install_gate(agent: Any, cfg_settings: Settings) -> ReadOnlyGate:
     return gate
 
 
+def pin_runtime(agent: Any) -> None:
+    """Empty the retry agent's fallback chain: it was built without one, and this makes sure nothing else
+    (a config default, a later change to construction) gives it a second runtime to move to."""
+    if getattr(agent, "__dict__", {}).get("_fallback_chain"):
+        agent._fallback_chain = []
+        agent._fallback_model = None  # the legacy single-entry mirror of the chain
+
+
 def _called_tools(agent: Any) -> Optional[list[str]]:
     """Tool names the agent's transcript shows it called; None when the transcript cannot be read."""
     messages = getattr(agent, "_session_messages", None)
@@ -232,7 +242,11 @@ def external_runtime(runtime: Any) -> bool:
 
 def worker_settled(worker_state: Any, seconds: float = SETTLE_SECONDS) -> bool:
     """Whether the failed attempt's worker has finished (waits up to *seconds*). No recorded worker, or one
-    still running after the wait, is not settled: the retry must never run beside the attempt it replaces."""
+    still running after the wait, is not settled: the retry must never run beside the attempt it replaces.
+
+    This proves the agent's own run has returned or raised, nothing more. Work that run handed off (a
+    background process, a delegated child) is not tracked here; a failed attempt that used such a tool gets
+    no retry through :func:`needs_acting_tools`, which the caller checks after this."""
     future = worker_state.get("future") if isinstance(worker_state, dict) else None
     if future is None or not hasattr(future, "done"):
         return False
