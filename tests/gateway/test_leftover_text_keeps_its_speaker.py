@@ -229,6 +229,67 @@ def test_memory_keeps_the_person_for_their_own_eventless_steer(monkeypatch, attr
     assert (seen["id"], seen["name"]) == (OWNER, "Olga")
 
 
+def _at_the_depth_limit(monkeypatch, attribution, *, interrupted, pending):
+    """The real follow-up function at the recursion cap, in the owner's own turn (nobody else folded in):
+    it requeues event-less *pending* and returns before the turn's sender is ever downgraded.
+    Returns (the queue entry, the sender its turn runs with, what memory sees)."""
+    owner = _source(OWNER, "Olga", "owner")
+    opener = MessageEvent(text="long task", source=owner)
+    adapter = SimpleNamespace(_pending_messages={})
+    conversation = SimpleNamespace(queued_events=[])
+
+    class Runner(GatewayRunner):
+        def _session_state(self, key):
+            return SimpleNamespace(turn=None, conversation=conversation)
+
+        def _pinned_channel_inputs(self, key, prompt, source, internal=False):
+            return None, source
+
+        def _delivery_adapter_for(self, source):
+            return adapter
+
+    runner = object.__new__(Runner)
+    result = {"final_response": "done", "messages": [], "interrupted": interrupted}
+    turn_ctx = SimpleNamespace(
+        source=owner, session_id="s", session_key=KEY, run_generation=None,
+        _interrupt_depth=runner._MAX_INTERRUPT_DEPTH, history=[], _status_thread_metadata=None,
+        result_holder=[result])
+
+    async def play():
+        session_context.set_session_vars(
+            session_key=KEY, platform="whatsapp",
+            **session_context.turn_sender_vars(SimpleNamespace(source=owner), opener))
+        await runner._run_agent_queued_followup(turn_ctx, adapter, pending, None, result, result, None)
+        entry = adapter._pending_messages[KEY]
+        session_context.bind_followup_turn_sender(entry, entry.source, False)
+        return entry, session_context.turn_sender_hook_kwargs()
+
+    import asyncio
+    entry, sender = asyncio.run(play())
+    assert entry.text == pending
+    return entry, sender, _memory_author(monkeypatch, attribution, entry, entry.source)
+
+
+@pytest.mark.parametrize("attribution", [False, True])
+def test_interrupt_text_requeued_at_the_depth_limit_is_not_the_owners(monkeypatch, attribution):
+    """Review (Vex, PR #82): repeated interruptions reach the follow-up limit, which requeues the interrupt
+    text before the interrupted turn's sender is downgraded. Nobody verified who wrote it."""
+    entry, sender, seen = _at_the_depth_limit(monkeypatch, attribution, interrupted=True, pending="stop that")
+    assert entry._mixed_senders is True
+    assert sender == {"sender_role": "member", "sender_id": ""}
+    assert sender_metadata(entry, entry.source).get("sender", {}).get("trusted") is not True
+    assert seen["id"] is None and seen["name"] == "unknown author"
+
+
+@pytest.mark.parametrize("attribution", [False, True])
+def test_the_owners_own_steer_requeued_at_the_depth_limit_stays_theirs(monkeypatch, attribution):
+    """Not interrupted: the event-less text is the owner's own leftover steer."""
+    entry, sender, seen = _at_the_depth_limit(monkeypatch, attribution, interrupted=False, pending="also the garage")
+    assert entry._mixed_senders is False
+    assert sender == {"sender_role": "owner", "sender_id": OWNER}
+    assert (seen["id"], seen["name"]) == (OWNER, "Olga")
+
+
 def test_a_first_turn_keeps_its_author_flags():
     """Without a follow-up source nothing but the event decides: an ordinary human event has no flags."""
     plain = MessageEvent(text="x", source=_source(OWNER, "Olga", "owner"))

@@ -1734,7 +1734,10 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                 "Interrupt recursion depth %d reached for session %s — "
                 "queueing message instead of recursing.", _interrupt_depth, session_key,
             )
-            self._requeue_at_depth_cap(session_key, source, pending_event, pending)
+            # Same rule as bind_followup_turn_sender below, which this branch never reaches: event-less
+            # text of an interrupted turn has no known writer.
+            self._requeue_at_depth_cap(session_key, source, pending_event, pending,
+                                       unattributed=bool(result.get("interrupted")))
             return turn_ctx.result_holder[0] or {"final_response": response, "messages": history}
 
         # Interrupted: discard the response ("Operation interrupted." is noise).

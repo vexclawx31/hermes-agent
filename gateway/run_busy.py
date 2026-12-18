@@ -146,19 +146,23 @@ class GatewayBusySessionMixin:
 
     def _requeue_at_depth_cap(
         self, session_key: Optional[str], source: SessionSource, pending_event: Optional[MessageEvent],
-        pending: Optional[str],
+        pending: Optional[str], *, unattributed: bool = False,
     ) -> None:
-        """Hand the follow-up the recursion cap refused back to the adapter FIFO, at its head."""
+        """Hand the follow-up the recursion cap refused back to the adapter FIFO, at its head.
+        *unattributed*: the turn was interrupted, so event-less *pending* is interrupt text of unknown
+        origin and its queue entry is never the opener's."""
         adapter = self._delivery_adapter_for(source)
         if not (adapter and session_key and (pending_event or pending)):
             return
         if pending_event is None:
             # An eventless follow-up (leftover /steer, interrupt text) has no slot entry of its
             # own; give it one so it survives like any queued turn.
-            pending_event = self._leftover_text_event(session_key, source, pending or "")
+            pending_event = self._leftover_text_event(session_key, source, pending or "", unattributed=unattributed)
         self._requeue_event_at_front(session_key, pending_event, adapter)
 
-    def _leftover_text_event(self, session_key: Optional[str], source: SessionSource, text: str) -> MessageEvent:
+    def _leftover_text_event(
+        self, session_key: Optional[str], source: SessionSource, text: str, *, unattributed: bool = False,
+    ) -> MessageEvent:
         """A queue entry for text the ended turn left over (an accepted /steer it never used, interrupt text).
 
         Called in that turn's own context. The entry is built from the turn's opener (*source*), but the text
@@ -166,11 +170,12 @@ class GatewayBusySessionMixin:
         (:func:`gateway.session_context.fold_turn_sender`), and interrupt text has no known writer. When the
         turn's sender is no longer the opener, the entry is marked ``_mixed_senders`` so the turn it starts
         runs as "member" with no id (:func:`gateway.session_context.turn_sender_vars`) and stores no trusted
-        sender, instead of coming back with the opener's role and id. The opener's own leftover keeps them."""
+        sender, instead of coming back with the opener's role and id. The opener's own leftover keeps them.
+        *unattributed* marks it regardless (interrupt text requeued before the turn's sender was downgraded)."""
         from gateway.session_context import turn_sender_hook_kwargs
         prompt, pinned_source = self._pinned_channel_inputs(session_key, None, source, internal=True)
         event = MessageEvent(text=text, source=pinned_source, channel_prompt=prompt)
-        if turn_sender_hook_kwargs()["sender_id"] != str(getattr(source, "user_id", None) or ""):
+        if unattributed or turn_sender_hook_kwargs()["sender_id"] != str(getattr(source, "user_id", None) or ""):
             event._mixed_senders = True
         return event
 
