@@ -897,6 +897,14 @@ def _human_decision(spec: _GateSpec, *, command: str, description: str,
                                            session_key, human_present=is_cli or is_gateway or is_ask)
         if result is not None:
             return result
+    if approval_context._is_shared_chat_approval_context():
+        # approvals.shared_chat_mode: deny — here a person would be asked. No request is sent to a chat others
+        # read, nothing is left pending for a button or /approve, and the result carries fixed wording only
+        # (no command, script, description or plugin reason).
+        logger.warning("Approval needed in a shared chat (pattern: %s): blocked, no request sent "
+                       "(approvals.shared_chat_mode: deny).", pattern_key)
+        return _blocked(approval_context.SHARED_CHAT_BLOCK, pattern_key=pattern_key,
+                        description=approval_context.SHARED_CHAT_DESCRIPTION)
     pending_body = pending_body() if pending_body else None
     once_only = smart_denied or human_required
     allow_permanent = not once_only

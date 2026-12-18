@@ -289,6 +289,15 @@ def _request_protected_instruction_approval(reasons: list[str], task_id: str = "
     except Exception:
         return blocked.format(why=_APPROVAL_UNAVAILABLE)
 
+    # approvals.shared_chat_mode: deny — no approval request in a chat others read (it names the file and
+    # anyone there could answer it). Fixed wording, nothing sent, nothing pending, nothing written.
+    try:
+        from tools import approval_context as _approval_context
+        if _approval_context._is_shared_chat_approval_context():
+            return _approval_context.SHARED_CHAT_BLOCK
+    except Exception:
+        return blocked.format(why=_APPROVAL_UNAVAILABLE)
+
     # Gateway surface: block on the button round-trip when a notify callback
     # is registered for this session. One-operation only — no scope buttons.
     session_key = get_current_session_key()

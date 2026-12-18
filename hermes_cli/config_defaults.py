@@ -1668,6 +1668,11 @@ DEFAULT_CONFIG = {
         "cron_mode": "deny",
         "single_query_mode": "deny",
         "unattended_mode": "deny",
+        # shared_chat_mode: ask | deny — what a turn from a chat that is not one-to-one (group, channel) does
+        # when it hits an approval. ask (default) posts the request there, as before. deny posts nothing in
+        # that chat (the request shows the command or script, and anyone reading could answer it): the action
+        # is blocked at once and the agent says it needs approval one-to-one. Never approves anything.
+        "shared_chat_mode": "ask",
         # Extra rules for the smart-approval guardian's SYSTEM prompt, e.g. "Always ESCALATE
         # commands touching /etc".
         "smart_policy": "",
