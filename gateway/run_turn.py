@@ -837,17 +837,28 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         }
 
     @staticmethod
-    def _plugin_author_turn_kwargs(event: Any) -> dict[str, Any]:
+    def _plugin_author_turn_kwargs(event: Any, followup_source: Any = None) -> dict[str, Any]:
         """``{"plugin_author": <PluginAuthor>}`` for a plugin-authored event, else ``{}`` so a human
-        turn's ``_run_agent`` call stays exactly as it was. A plugin-authored event that still got
-        merged with another sender's (``_mixed_senders``; the merge sites refuse this) runs with an
-        unverified, unknown author instead: neither the bot's nor the human's."""
+        turn's ``_run_agent`` call stays exactly as it was. An event carrying more than one sender's
+        text (``_mixed_senders``: a merged burst, a member's leftover steer requeued from the owner's
+        turn, a plugin event merged with a human's) runs with an unverified, unknown author instead:
+        nobody's id reaches the memory provider's ``on_turn_start`` and no recall scope is set.
+
+        *followup_source* is given for the in-band follow-up only. An event-less follow-up (leftover
+        steer, interrupt text) has no event to mark, so it is unknown-authored whenever the turn's
+        bound sender is no longer that source's user (a fold by someone else or an interrupt
+        downgraded it; ``bind_followup_turn_sender`` ran just before). The user's own leftover steer
+        keeps them as the author."""
         from agent.plugin_author import event_plugin_author
+        if getattr(event, "_mixed_senders", False):
+            return {"unknown_author": True}
+        if event is None and followup_source is not None:
+            from gateway.session_context import turn_sender_hook_kwargs
+            if turn_sender_hook_kwargs()["sender_id"] != str(getattr(followup_source, "user_id", None) or ""):
+                return {"unknown_author": True}
         author = event_plugin_author(event)
         if author is None:
             return {}
-        if getattr(event, "_mixed_senders", False):
-            return {"unknown_author": True}
         return {"plugin_author": author}
 
     async def _run_agent(
@@ -1834,7 +1845,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                     **reply_expected_metadata(next_reply_expected), **diagnostic_metadata(pending_event),
                     **sender_metadata(pending_event, next_source), **plugin_author_metadata(pending_event)} or None,
                 # The author rides the queued event itself, never next_source's human.
-                **self._plugin_author_turn_kwargs(pending_event),
+                **self._plugin_author_turn_kwargs(pending_event, next_source),
             )
         except asyncio.CancelledError:
             await _run_followup_processing_hook(
