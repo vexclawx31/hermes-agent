@@ -225,17 +225,32 @@ def _get_shared_chat_approval_mode() -> str:
         return "ask"
 
 
+# Surfaces that bind a session platform but are not a messaging chat: the local viewer and the programmatic
+# platforms (which have their own ``unattended_mode``).
+_NOT_A_MESSAGING_CHAT = frozenset({"", "local"}) | _UNATTENDED_APPROVAL_PLATFORMS
+
+SHARED_CHAT_BLOCK = (
+    "BLOCKED: this step needs a person's approval, and approval is not asked for in a shared chat. Nothing was "
+    "run or written. Do NOT show, quote or describe the command, script or file content in this chat, and do "
+    "not try the same thing another way. Answer without it if you can; otherwise say in plain words that this "
+    "step needs the person's approval in a one-to-one chat.")
+SHARED_CHAT_DESCRIPTION = "approval needed (not shown in a shared chat)"
+
+
 def _is_shared_chat_approval_context() -> bool:
-    """True when ``approvals.shared_chat_mode`` is ``deny`` and the turn comes from a chat that is not
-    one-to-one (a group, a channel, a thread in one: any bound chat type other than ``dm``).
+    """True when ``approvals.shared_chat_mode`` is ``deny`` and the turn comes from a messaging chat that is
+    not positively a one-to-one chat: a group, a channel, a thread, or a messaging turn whose chat type is
+    missing (missing metadata is not proof of a private audience).
 
     An approval request shows the command or script, and its buttons or ``/approve`` can be used by whoever
     reads the chat. Both sit outside the model's reply, so nothing the model is told about discretion covers
-    them. With ``deny`` no request is sent to such a chat at all: the flagged action is blocked at once and the
-    model is told to say, in its own words, that this needs approval one-to-one. A session with no chat type
-    (CLI, TUI, API) is not a shared chat; cron and unattended platforms keep their own modes."""
-    chat_type = _session_env("HERMES_SESSION_CHAT_TYPE").strip().lower()
-    if not chat_type or chat_type == "dm":
+    them. With ``deny`` no request is sent to such a chat and nothing is left pending: the step that would ask
+    a person is blocked at once with fixed wording (:data:`SHARED_CHAT_BLOCK`). What needs no person (a smart
+    approval's low-risk verdict, an allowlisted command, an earlier answer) is unchanged. CLI, TUI and local
+    sessions are not messaging chats; cron and unattended platforms keep their own modes."""
+    if _get_session_platform().strip().lower() in _NOT_A_MESSAGING_CHAT:
+        return False
+    if _session_env("HERMES_SESSION_CHAT_TYPE").strip().lower() == "dm":
         return False
     return _get_shared_chat_approval_mode() == "deny"
 
