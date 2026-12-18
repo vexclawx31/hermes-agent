@@ -213,6 +213,33 @@ def _is_single_query_approval_context() -> bool:
     return is_truthy_value(_session_env("HERMES_SINGLE_QUERY_SESSION"))
 
 
+def _get_shared_chat_approval_mode() -> str:
+    """Read ``approvals.shared_chat_mode``: 'ask' (default: the approval request is posted in the chat the turn
+    came from, as before) or 'deny'. Any other value is 'ask': this switch only ever removes a prompt, it never
+    approves anything."""
+    try:
+        from hermes_cli.config import load_config_readonly
+        mode = str(cfg_get(load_config_readonly(), "approvals", "shared_chat_mode", default="ask")).lower().strip()
+        return "deny" if mode == "deny" else "ask"
+    except Exception:
+        return "ask"
+
+
+def _is_shared_chat_approval_context() -> bool:
+    """True when ``approvals.shared_chat_mode`` is ``deny`` and the turn comes from a chat that is not
+    one-to-one (a group, a channel, a thread in one: any bound chat type other than ``dm``).
+
+    An approval request shows the command or script, and its buttons or ``/approve`` can be used by whoever
+    reads the chat. Both sit outside the model's reply, so nothing the model is told about discretion covers
+    them. With ``deny`` no request is sent to such a chat at all: the flagged action is blocked at once and the
+    model is told to say, in its own words, that this needs approval one-to-one. A session with no chat type
+    (CLI, TUI, API) is not a shared chat; cron and unattended platforms keep their own modes."""
+    chat_type = _session_env("HERMES_SESSION_CHAT_TYPE").strip().lower()
+    if not chat_type or chat_type == "dm":
+        return False
+    return _get_shared_chat_approval_mode() == "deny"
+
+
 def _no_user_can_answer() -> bool:
     """True in single-query (-q), cron and unattended-platform sessions. `hermes chat -q` still registers the
     CLI panel callback, so a prompt that only checks for a callback would wait the full timeout for nobody."""
