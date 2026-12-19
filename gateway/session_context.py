@@ -435,18 +435,6 @@ def turn_requester_id() -> str | None:
     return holder.sender_id if isinstance(holder, _TurnSender) else None
 
 
-def turn_is_automatic_wake() -> bool:
-    """Whether the turn bound here is an automatic wake and nothing else: no plugin or bot wrote it, and no text was
-    folded into it since."""
-    from agent.plugin_author import event_plugin_author
-    event = _SESSION_TURN_EVENT.get()
-    # ``_input_joined`` must be there and False: an event that cannot say so proves nothing.
-    return (getattr(event, "internal", False) is True and getattr(event, "_input_joined", None) is False
-            and getattr(event, "_mixed_senders", False) is not True
-            and getattr(event, "user_id", None) != "" and event_plugin_author(event) is None
-            and not (getattr(event, "metadata", None) or {}).get("turn_author"))
-
-
 def turn_sender_changed(source: Any) -> bool:
     """Whether the turn bound in THIS context no longer runs as *source*'s person: another sender's text, or text
     of unknown origin, lowered it. With no turn bound here nothing vouches for the person, so True."""

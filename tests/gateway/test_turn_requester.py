@@ -149,8 +149,7 @@ def test_a_gateway_made_turn_in_a_one_to_one_chat_has_no_role_and_no_id(kind):
     event = GATEWAY_MADE[kind](_source(role="", chat_type="dm"))
     _bind(event)
     assert session_context.turn_sender_hook_kwargs() == {"sender_role": "", "sender_id": ""}
-    # A wake there still continues the person's own work (test_an_untouched_wake_in_a_persons_own_chat…).
-    assert _credit() == ((OWNER, OWNER) if event.internal else (None, ""))
+    assert _credit() == (None, "")
 
 
 @pytest.mark.parametrize("attribution", [False, True])
@@ -320,11 +319,3 @@ def test_a_turn_whose_opener_has_no_id_is_nobodys():
 
 def test_no_turn_bound_is_nobodys():
     assert session_context.turn_sender_changed(_source()) is True
-
-
-@pytest.mark.parametrize("kind, kept", [("wake", True), ("goal prompt", False), ("heartbeat", False)])
-def test_an_untouched_wake_in_a_persons_own_chat_continues_their_work(kind, kept):
-    """1.0: their jobs stay theirs after a background result. A group, and any text that joins, is nobody's (above)."""
-    source = _source(role="", chat_type="dm")
-    _bind(GATEWAY_MADE[kind](source))
-    assert _credit() == ((OWNER, OWNER) if kept else (None, ""))

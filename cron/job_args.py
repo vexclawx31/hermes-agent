@@ -81,16 +81,12 @@ def _changer_from_context() -> dict[str, str]:
 def _requester_id(session_user_id: str) -> str:
     """Who a job made or changed in this turn is credited to. *session_user_id* is the user of the message that OPENED
     the turn; it stays bound when another person's text is folded in and when the gateway starts a turn itself, so alone
-    it would credit someone else's request, or nobody's, to the opener. Outside a gateway turn it stands."""
-    from approval.context import is_one_to_one_chat
-    from gateway.session_context import turn_is_automatic_wake, turn_requester_id
+    it would credit someone else's request, or nobody's, to the opener. An automatic wake is nobody's request in any
+    chat, a one-to-one chat included: it continues work without becoming its recipient. Outside a gateway turn the
+    session's user stands."""
+    from gateway.session_context import turn_requester_id
     requester = turn_requester_id()
-    if requester is None:
-        return session_user_id
-    if not requester and turn_is_automatic_wake() and is_one_to_one_chat():
-        # An untouched wake in a person's own one-to-one chat continues that person's work.
-        return session_user_id
-    return requester
+    return session_user_id if requester is None else requester
 
 
 def _origin_from_env(

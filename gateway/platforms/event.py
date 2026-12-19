@@ -192,9 +192,6 @@ class MessageEvent:
     # loop prompt). Such an event may stay non-``internal``, so authorization and the emergency stop still apply to it,
     # but nobody typed it: it has no human sender (gateway/session_context.event_has_no_human_sender).
     _synthetic: bool = field(default=False, init=False, repr=False, compare=False)
-    # Set when ANY other input joined this one (a merge, a steer, a redirect), the same sender's included: an
-    # automatic wake with it is no longer only a wake (gateway/session_context.turn_is_automatic_wake).
-    _input_joined: bool = field(default=False, init=False, repr=False, compare=False)
     # Host-built author of a plugin-injected turn (agent/plugin_author.PluginAuthor). Set only by the
     # gateway's plugin injection dispatch after construction; never from ingress metadata.
     _plugin_author: Any = field(default=None, init=False, repr=False, compare=False)
@@ -277,7 +274,6 @@ class MessageEvent:
         event: Optional[MessageEvent] = self
         while event is not None:
             event._turn_origin = None
-            event._input_joined = True  # only called once a person's input joined the turn
             event = getattr(event, "_rewritten_from", None)
 
     def accept_interrupt(self) -> None:
@@ -293,8 +289,6 @@ class MessageEvent:
         """One turn now answers *other* too: an addressed message wins, then an unknown one.
         Every merge site calls this, so it also marks a merge across senders: the persisted row
         can then no longer be attributed to this event's sender alone."""
-        if other is not self:
-            self._input_joined = True
         if other is not self and (getattr(other, "_mixed_senders", False)
                                   or _event_sender_key(other) != _event_sender_key(self)):
             self._mixed_senders = True
