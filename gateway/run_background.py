@@ -92,7 +92,7 @@ class GatewayBackgroundMixin:
                     quiet_mode=True,
                     verbose_logging=False,
                     enabled_toolsets=enabled_toolsets,
-                    disabled_toolsets=disabled_toolsets,
+                    disabled_toolsets=disabled_toolsets, skip_memory=self._source_skips_memory(source),
                     reasoning_config=reasoning_config,
                     service_tier=turn_route.get("service_tier"),
                     request_overrides=turn_route.get("request_overrides"),

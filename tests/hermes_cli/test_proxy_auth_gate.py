@@ -490,7 +490,7 @@ def test_published_proxy_token_is_protected_by_credential_file_guards(tmp_path, 
     from gateway.platforms import base as gw_base
     from hermes_cli.ssh_workspace_fs import _ssh_rename_payload
     from hermes_cli.web_routers.files import _is_sensitive_path
-    from terminal_backends.credential_files import clear_credential_files, register_credential_file
+    from terminal_backends.credential_files import clear_credential_files, register_credential_files
 
     hermes_home = tmp_path / ".hermes"
     hermes_home.mkdir()
@@ -506,7 +506,7 @@ def test_published_proxy_token_is_protected_by_credential_file_guards(tmp_path, 
     try:
         assert fs.get_read_block_error(str(token_path))
         assert fs.is_write_denied(str(token_path))
-        assert not register_credential_file(proxy_cli.PROXY_TOKEN_FILE)
+        assert register_credential_files([proxy_cli.PROXY_TOKEN_FILE]) == [proxy_cli.PROXY_TOKEN_FILE]  # refused
         assert gw_base.validate_media_delivery_path(str(token_path)) is None
         assert _is_sensitive_path(token_path)
         guard = json.loads(_ssh_rename_payload("a", "b", "/home/u"))  # what the remote rename refuses

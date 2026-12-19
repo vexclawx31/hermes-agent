@@ -707,6 +707,10 @@ class ElicitationHandler:
         from approval import context as _ctx
         from approval.prompt import request_elicitation_consent
 
+        # approvals.shared_chat_mode: deny — a server's question is a consent request too: not posted where others
+        # read and could answer it, whichever way it would be asked.
+        if _ctx._is_shared_chat_approval_context():
+            return FormOutcome("decline")
         asker = current_form_asker()
         if asker is not None and not _ctx._no_user_can_answer():
             return ask_form(asker, self.server_name, message, schema, ended)

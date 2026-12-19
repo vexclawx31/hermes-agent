@@ -39,9 +39,14 @@ def dispatch_sandbox_call(tool_name: str, tool_args: dict, task_id: str, **ident
 
 
 def _default_dispatch(task_id, session_id=None, turn_id=None, conversation_id=None):
+    from agent.deadline import tool_budget
+
     def dispatch(tool_name, tool_args):
-        return dispatch_sandbox_call(tool_name, tool_args, task_id, session_id=session_id,
-                                     turn_id=turn_id, conversation_id=conversation_id)
+        # Per-call local and remote RPC inherit the enclosing execute_code
+        # context, whose executor budget does not cover the cell's own bound.
+        with tool_budget(None):
+            return dispatch_sandbox_call(tool_name, tool_args, task_id, session_id=session_id,
+                                         turn_id=turn_id, conversation_id=conversation_id)
     return dispatch
 
 

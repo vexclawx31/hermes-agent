@@ -561,6 +561,10 @@ class GatewayAuthorizationMixin:
             return None
         from gateway.session_identity import identity_of, restore_identity
         restore_identity(source, runner=self, transport_profile=getattr(entry, "transport_profile", None))
+        # Fork: a stored origin carries no trusted-group markers. Without them the shared route is keyed to its last
+        # speaker, and a background result finished after a restart is refused until someone speaks again.
+        from gateway.session_envelope import _reannotate_adapter_trust
+        _reannotate_adapter_trust(self, source)
         if (getattr(getattr(self, 'config', None), 'multiplex_profiles', False)
                 and not self._names_receiving_bot(source, identity_of(source))
                 and self._fronting_relay(source.platform, None) is not None):
@@ -626,6 +630,17 @@ class GatewayAuthorizationMixin:
         if isinstance(sender_allow, str):
             return bool(sender_allow.strip())
         return isinstance(sender_allow, (list, tuple, set)) and any(str(item).strip() for item in sender_allow)
+
+    def _adapter_group_sender_verdict(self, source, user_id, adapter_profile) -> Optional[bool]:
+        """Live adapter verdict for a group sender when it declares ``group_sender_rules_active``; None otherwise."""
+        adapter = self._authorization_adapter(source.platform, profile=adapter_profile)
+        if adapter is None or getattr(adapter, "group_sender_rules_active", False) is not True:
+            return None
+        try:
+            return bool(adapter._is_group_allowed(str(source.chat_id or ""), str(user_id or "")))
+        except Exception:  # health: allow BLE001 -- sender-rule check failing must deny, never fall through to broader grants
+            logger.warning("group sender rule check failed; denying", exc_info=True)
+            return False
 
     def _pairing_store_for(self, source: SessionSource):
         """Per-profile PairingStore for a source; the global ``self.pairing_store`` serves unstamped
@@ -884,7 +899,9 @@ class GatewayAuthorizationMixin:
         self._under_authorization_profile(source, lambda: guard.settle_turn(
             self._bot_loop_guard_conversation(source), agent_result))
 
-    def _is_user_authorized(self, source: SessionSource, *, allow_adapter_delegation: bool = True) -> bool:
+    def _is_user_authorized(
+        self, source: SessionSource, *, allow_adapter_delegation: bool = True, fresh_group_sender_rules: bool = False,
+    ) -> bool:
         """Whether a user may use the bot.
 
         Order: trusted-upstream delegation, chat-scoped group allowlists, ``{PLATFORM}_ALLOW_BOTS``,
@@ -892,14 +909,17 @@ class GatewayAuthorizationMixin:
         ``GATEWAY_ALLOW_ALL_USERS``, default deny. A bot-authored message that any of these admits
         is still refused while its chat's loop guard is cooling down.
         """
-        if not self._principal_authorized(source, allow_adapter_delegation=allow_adapter_delegation):
+        if not self._principal_authorized(source, allow_adapter_delegation=allow_adapter_delegation,
+                                          fresh_group_sender_rules=fresh_group_sender_rules):
             return False
         if not getattr(source, "is_bot", False):
             return True
         # The guard judges the final verdict: a chat allowlist admits a bot before the ALLOW_BOTS block runs.
         return not self._bot_loop_guard_instance().blocked(self._bot_loop_guard_conversation(source))
 
-    def _principal_authorized(self, source: SessionSource, *, allow_adapter_delegation: bool) -> bool:
+    def _principal_authorized(
+        self, source: SessionSource, *, allow_adapter_delegation: bool, fresh_group_sender_rules: bool = False,
+    ) -> bool:
         """The allowlist verdict alone, before the bot loop guard."""
         from gateway.session_local import authorize_local_source
         local_verdict = authorize_local_source(self, source)
@@ -915,6 +935,17 @@ class GatewayAuthorizationMixin:
         chat_type_norm = str(source.chat_type or "").strip().lower()
         is_group = chat_type_norm in _GROUP_CHAT_TYPES
         is_group_or_forum = chat_type_norm in _GROUP_FORUM_TYPES
+        # Per-group sender rules (WhatsApp ``groups.<id>.allow_from``) are authoritative for group turns:
+        # re-check this sender on the live adapter before allow-all, chat-scoped and env allowlist grants.
+        # ``fresh_group_sender_rules``: durable native admission and its stored-row replay run with
+        # delegation off, but their source identity is the platform event the adapter itself admitted,
+        # not a caller's choice, so the live adapter's fresh verdict applies there too. Callers that
+        # name an identity themselves (plugin injection) and the role-reauthorization shortcut leave it
+        # off; the caller-flag grants below stay delegation-gated either way.
+        if is_group and (allow_adapter_delegation or fresh_group_sender_rules):
+            sender_rules = self._adapter_group_sender_verdict(source, source.user_id, adapter_profile)
+            if sender_rules is not None:
+                return sender_rules
         if self._chat_scoped_grant(source, adapter_profile, is_group, allow_adapter_delegation):
             return True
         user_id = source.user_id

@@ -709,9 +709,10 @@ class TestRegisterSessionMcpServers:
              patch("tools.schemas.get_tool_definitions", return_value=fake_tools) as mock_defs:
             await agent._register_session_mcp_servers(state, [server])
 
+        from tools.toolsets import session_disabled_toolsets
         mock_defs.assert_called_once_with(
             enabled_toolsets=["hermes-acp", "mcp-srv"],
-            disabled_toolsets=None,
+            disabled_toolsets=session_disabled_toolsets(None, state.agent.platform),
             quiet_mode=True,
         )
         assert state.agent.enabled_toolsets == ["hermes-acp", "mcp-srv"]

@@ -1638,6 +1638,8 @@ def _build_cli_from_args(model, toolsets, provider, reasoning, api_key, base_url
             except Exception as exc:  # surfaced by finalize
                 cli._preload_skills_error = exc
 
+        cli._preload_skills_requested = [*auto_load_names, *(s for s in parsed_skills if s not in auto_load_names)]
+        cli._launch_skills_requested = list(parsed_skills)  # -s only: reported missing if the preload never lands
         cli._preload_skills_thread = threading.Thread(target=_load_preloaded_skills, name="skills-preload", daemon=True)
         cli._preload_skills_thread.start()
     return cli

@@ -81,6 +81,25 @@ plugins:
   # need your consent are skipped and reported. To turn this off (`hermes plugins auto-update off`):
   # auto_apply: false
 
+  # A feature that moved out of core into the plugin catalog (a memory.provider such
+  # as honcho or hindsight, or homeassistant/spotify/langfuse) and is not installed:
+  # true installs its catalog plugin from the network on agent/gateway start and
+  # `hermes update`. false (default) warns with the `hermes plugins install <name>`
+  # command, runs without it and leaves config.yaml untouched.
+  auto_install_left_core: false
+
+  # Per-plugin host API grants (all default off), keyed by the plugin's registry key:
+  # entries:
+  #   my-plugin:
+  #     # Let the plugin start or continue messaging-gateway turns (ctx.inject_message
+  #     # with session_key or origin).
+  #     allow_gateway_injection: true
+  #     # Also let it name the agent that wrote the injected text
+  #     # (ctx.inject_message(author={"id": ..., "name": ...})). The turn is shown and
+  #     # recorded as that agent; routing and authorization still use the origin.
+  #     # Requires allow_gateway_injection.
+  #     allow_injection_author: true
+
 # =============================================================================
 # Model Configuration
 # =============================================================================
@@ -638,6 +657,10 @@ browser:
   # profile for every local session (empty = a throwaway profile per session).
   # executable_path: ""
   # user_data_dir: ""
+  # own_profile: true with BOTH keys above = the agent's own signed-in browser:
+  # started at the first browser call, stopped with its last session, launched
+  # with the real OS key store (no mock keychain), owned tabs per session.
+  # own_profile: false
   # chromium_args: ["--lang=de"]
 
   # With a cloud provider (Browserbase, Browser Use, ...), LAN/localhost URLs
@@ -1502,6 +1525,20 @@ platform_toolsets:
   signal: [hermes-signal]
   # Plugin platforms (teams, google_chat, ...) need no row: they default to hermes-<platform> once loaded.
 
+# Optional ceiling for PLUGIN toolsets: where each one may exist at all.
+# Unset (default): plugin toolsets follow the lists above (and are on wherever a
+# platform has no record of them). Set: a plugin toolset is available only on the
+# platforms its list names; a plugin toolset not listed here, an empty list, or a
+# malformed value is OFF everywhere. The lists above can still turn a toolset off
+# inside the ceiling, never on outside it. Cron job, delegate and request toolset
+# lists obey it too. Delegated subagents inherit their parent's ceiling.
+# Careful: the key with no entries (e.g. all lines commented out) is null, which
+# also turns every plugin toolset OFF. Remove the key itself to go back to unset.
+#
+# plugin_toolset_platforms:
+#   slack_joined_history: [slack, whatsapp]
+#   whatsapp_archive: [whatsapp, slack, cron]
+
 # =============================================================================
 # Gateway Platform Settings
 # =============================================================================
@@ -2238,6 +2275,14 @@ display:
 #   # Names and usernames are NOT affected (user-chosen, publicly visible).
 #   # Routing/delivery still uses the original values internally.
 #   redact_pii: false
+#   # Sender attribution for recall (agent/recall_scope.py). "enforce" scopes every recall path
+#   # (session_search, memory providers, built-in MEMORY.md/USER.md, cron context_from, history
+#   # replay) to the turn's verified sender or chat, or a cron job's `recall_scope`; unattributed
+#   # history is never recalled and conversations that predate enforcement start fresh once.
+#   # "attribute" keeps recall across chats as with "off" but labels who wrote each recalled item
+#   # (compression summaries, session_search rows, memory providers) from verified senders; what to
+#   # share with whom is left to the agent's judgement.
+#   recall_scope: off
 
 # =============================================================================
 # Shell-script hooks

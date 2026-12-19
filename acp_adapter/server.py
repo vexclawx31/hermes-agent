@@ -496,6 +496,7 @@ class HermesACPAgent(SlashCommandsMixin, acp.Agent):
         try:
             from tools.schemas import get_tool_definitions
             from agent.memory_manager_tools import inject_memory_provider_tools
+            from tools.toolsets import agent_disabled_toolsets
 
             agent = state.agent
             agent.enabled_toolsets = _expand_acp_enabled_toolsets(
@@ -506,7 +507,7 @@ class HermesACPAgent(SlashCommandsMixin, acp.Agent):
             agent._delegation_backend = saved_backend()  # the session routes on what its delegate_task is built from
             agent.tools = get_tool_definitions(
                 enabled_toolsets=agent.enabled_toolsets,
-                disabled_toolsets=getattr(agent, "disabled_toolsets", None), quiet_mode=True,
+                disabled_toolsets=agent_disabled_toolsets(agent), quiet_mode=True,
             )
             agent.valid_tool_names = {tool["function"]["name"] for tool in agent.tools or []}
             inject_memory_provider_tools(agent)

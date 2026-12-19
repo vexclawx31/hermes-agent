@@ -1188,8 +1188,9 @@ def _resolve_continue_arg(args, *, use_tui: bool) -> None:
                 if use_tui:
                     new_sid = _create_titled_session(continue_val)
                 else:
-                    from hermes_cli.gateway_session_store import create_titled_session
-                    new_sid = create_titled_session(continue_val)
+                    from hermes_cli.gateway_session_store import classic_launch_from_args, create_titled_session
+                    new_sid = create_titled_session(continue_val, launch=classic_launch_from_args(args),
+                                                    source=getattr(args, "source", None))
                 if new_sid:
                     args.resume = new_sid
                 else:
@@ -2103,7 +2104,6 @@ def cmd_update(args):
         _finalize_update_output(_update_io_state)
 
 
-
 def _coalesce_session_name_args(argv: list) -> list:
     """Join unquoted multi-word session names after -c/--continue and -r/--resume: ``hermes -c Pokemon
     Agent Dev`` → ``['-c', 'Pokemon Agent Dev']``, up to the next flag or known top-level subcommand."""
@@ -2119,7 +2119,8 @@ def _coalesce_session_name_args(argv: list) -> list:
         from plugins.memory import active_memory_provider_commands
         _SUBCOMMANDS |= active_memory_provider_commands()
 
-    result = []
+    cut = argv.index("--") if "--" in argv else len(argv)  # after it: somebody else's argv (``browser run -- cmd -c x``)
+    argv, tail, result = argv[:cut], argv[cut:], []
     i = 0
     while i < len(argv):
         token = argv[i]
@@ -2139,7 +2140,7 @@ def _coalesce_session_name_args(argv: list) -> list:
         else:
             result.append(token)
             i += 1
-    return result
+    return result + tail
 
 
 from hermes_cli.profile_cmd import cmd_profile

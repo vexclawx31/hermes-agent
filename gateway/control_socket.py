@@ -212,6 +212,11 @@ def build_identify_payload() -> dict[str, Any]:
         "supervisor": supervisor, "launch_supervisor": supervisor, **_get_code_identity_fields()}
     from gateway.run_sessions_only import identity_fields
     payload.update(identity_fields())  # ``sessions_only: true`` only on such a gateway
+    with contextlib.suppress(ImportError):
+        from agent.secret_scope import is_multiplex_active
+
+        # Live mode, so a peer can tell a standalone gateway from a multiplexer (host_attach).
+        payload["multiplex"] = is_multiplex_active()
     with contextlib.suppress(Exception):
         # served_profiles (multiplex mode) is stamped into runtime status by the runner.
         served = (read_runtime_status() or {}).get("served_profiles")

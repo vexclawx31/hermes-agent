@@ -508,7 +508,25 @@ async def _call_tool_answering_input(session, server_name: str, tool_name: str, 
         state = result.request_state
 
 
-async def _call_tool_racing_stdio_death(server, server_name: str, tool_name: str, args: dict, progress_callback=None):
+SESSION_META_KEY = "hermes/session_source"
+
+
+def _session_meta(server) -> Optional[dict]:
+    """Fork (launch adapter): ``{"hermes/session_source": <source>}`` for a server whose config opts in
+    (``mcp_servers.<name>.session_meta: true``), read on the agent thread. The gateway binds the source
+    (a provenance label such as ``helpdesk-request``), so a shared server can tell which kind of turn
+    called it without reading process ancestry; the model cannot set it. Without one, the turn's trusted
+    origin (``platform:slack``, ``cron``; gateway.session_context.turn_origin). None when neither is
+    known, so a server that requires a source refuses. Off by default."""
+    if (getattr(server, "_config", None) or {}).get("session_meta") is not True:
+        return None
+    from gateway.session_context import get_session_env, turn_origin
+    source = str(get_session_env("HERMES_SESSION_SOURCE", "") or "").strip() or turn_origin().strip()
+    return {SESSION_META_KEY: source} if source else None
+
+
+async def _call_tool_racing_stdio_death(server, server_name: str, tool_name: str, args: dict, progress_callback=None,
+                                        meta=None):
     """``session.call_tool`` that fails fast when the stdio child is/gets dead: pre-call (a dead
     child must not hold the slot for the full timeout) and mid-call (race against
     ``_watch_stdio_children``). Both raise :class:`_StdioChildExited` for the respawn path, which
@@ -523,6 +541,8 @@ async def _call_tool_racing_stdio_death(server, server_name: str, tool_name: str
     # A progress callback makes the SDK send ``_meta.progressToken``, the spec's opt-in for
     # ``notifications/progress``; without one the server must stay silent.
     extra = {"progress_callback": progress_callback} if progress_callback is not None else {}
+    if meta:
+        extra["meta"] = meta
     _call_coro = _call_tool_answering_input(server.session, server_name, tool_name, args, extra)
     _watch_children = getattr(server, "_watch_stdio_children", None)
     if not inspect.iscoroutinefunction(_watch_children):
@@ -749,6 +769,7 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *,
             parallel = _server_key(server_name) in _store.parallel_safe
         image_paths: list[str] = []
         report = current_tool_progress()
+        meta = _session_meta(server)
 
         async def _on_progress(progress, total, message):
             if report is not None:
@@ -770,7 +791,8 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *,
                 reached_server = True
                 try:
                     result = await _call_tool_racing_stdio_death(
-                        server, server_name, tool_name, args, _on_progress if report is not None else None)
+                        server, server_name, tool_name, args, _on_progress if report is not None else None,
+                        meta=meta)
                 except Exception as exc:
                     if _never_reached_server(exc) or 401 in statuses.values():
                         reached_server = prev_reached

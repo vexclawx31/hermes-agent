@@ -33,6 +33,7 @@ from gateway.response_filters import (
     reply_expected_metadata,
 )
 from gateway.warning_notifications import diagnostic_metadata, diagnostic_turn_muted, diagnostic_wake_muted
+from gateway.sender_attribution import plugin_author_metadata, sender_metadata
 from gateway.session import (
     SessionSource, _session_key_namespace, build_channel_continuity_note,
     build_session_context,
@@ -172,9 +173,15 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             len(event.text or ""), getattr(event, "reply_to_message_id", None),
         )
 
+        from gateway.injected_turn import clear_injected_turn
         from gateway.run_turn_setup_guard import run_preagent_setup
-        setup, reply = await run_preagent_setup(self, event, source, _quick_key, run_generation)
+        try:
+            setup, reply = await run_preagent_setup(self, event, source, _quick_key, run_generation)
+        except BaseException:
+            clear_injected_turn()  # revocation never depends on the prepare path's own cleanup
+            raise
         if setup is None:
+            clear_injected_turn()
             return reply
         source, session_entry, session_key, prepared, _session_env_tokens, hook_ctx, channel = setup
         if hook_ctx is None:  # a heartbeat whose owner moved during setup: nothing to run
@@ -204,9 +211,12 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                 reply_expected=event.reply_expected,
                 persist_user_display_metadata={
                     "gateway_input_owner": prepared.persistence_owner, **persisted_user_metadata_for_event(event),
-                    **reply_expected_metadata(event.reply_expected), **diagnostic_metadata(event)},
+                    **reply_expected_metadata(event.reply_expected), **diagnostic_metadata(event),
+                    **sender_metadata(event, getattr(event, "source", None) or _turn_source),
+                    **plugin_author_metadata(event)},
                 message_type=event.message_type,
                 scheduled_heartbeat=bool(getattr(event, "_heartbeat_session_id", None)),
+                **self._plugin_author_turn_kwargs(event),
             )
             _turn_seconds = time.monotonic() - _turn_started_monotonic
 
@@ -385,20 +395,14 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
     def _resolve_enabled_toolsets_for_source(
         self, user_config: dict, source: SessionSource, platform_key: str,
     ) -> list:
-        """Enabled toolsets for an agent run, honoring an adapter ``toolsets_for_source()`` override
-        validated through the SAME ``_get_platform_tools`` path (unknown / platform-restricted
-        toolsets dropped, not trusted)."""
-        from tools.toolsets import _get_platform_tools
-        try:
-            adapter = self._delivery_adapter_for(source)
-            override = adapter.toolsets_for_source(source) if adapter is not None else None
-        except Exception:
-            override = None
-        if isinstance(override, list):
-            pts = dict(user_config.get("platform_toolsets") or {})
-            pts[platform_key] = [str(x) for x in override]
-            user_config = {**user_config, "platform_toolsets": pts}
-        return sorted(_get_platform_tools(user_config, platform_key))
+        """Enabled toolsets for an agent run, honoring an adapter ``toolsets_for_source()`` override."""
+        from gateway.run_turn_toolsets import resolve_enabled_toolsets_for_source
+        return resolve_enabled_toolsets_for_source(self._delivery_adapter_for, user_config, source, platform_key)
+
+    def _source_skips_memory(self, source: SessionSource) -> bool:
+        """No profile memory or external memory provider for exact-override guest callers."""
+        from gateway.run_turn_toolsets import source_skips_memory
+        return source_skips_memory(self._delivery_adapter_for, source)
 
     def _resolve_turn_toolsets(self, user_config: dict, source: SessionSource, platform_key: str):
         """``(enabled_toolsets, disabled_toolsets)`` for an agent run on ``source``."""
@@ -761,6 +765,37 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             "session_id": session_id,
             "response_previewed": _stream_consumer is not None and bool(full_response),
         }
+
+    @staticmethod
+    def _plugin_author_turn_kwargs(event: Any, followup_source: Any = None) -> dict[str, Any]:
+        """``{"plugin_author": <PluginAuthor>}`` for a plugin-authored event, else ``{}`` so a human
+        turn's ``_run_agent`` call stays exactly as it was. An event carrying more than one sender's
+        text (``_mixed_senders``: a merged burst, a member's leftover steer requeued from the owner's
+        turn, a plugin event merged with a human's) runs with an unverified, unknown author instead:
+        nobody's id reaches the memory provider's ``on_turn_start`` and no recall scope is set.
+
+        *followup_source* is given for the in-band follow-up only. An event-less follow-up (leftover
+        steer, interrupt text) has no event to mark, so it is unknown-authored whenever the turn's
+        bound sender is no longer that source's user (a fold by someone else or an interrupt
+        downgraded it; ``bind_followup_turn_sender`` ran just before). The user's own leftover steer
+        keeps them as the author."""
+        from agent.plugin_author import event_plugin_author
+        if getattr(event, "_mixed_senders", False):
+            return {"unknown_author": True}
+        if getattr(event, "internal", False) is True and event_plugin_author(event) is None:
+            # An automatic wake: nobody is asking. A delivery that names its own author (another bot's message)
+            # keeps that author, its bot flag and its hop count (agent/bot_chain.py).
+            # Only what the delivery itself names: an admission's author can be the peer its session came from.
+            named = (getattr(event, "metadata", None) or {}).get("turn_author")
+            return {} if isinstance(named, dict) and named else {"unknown_author": True}
+        if event is None and followup_source is not None:
+            from gateway.session_context import turn_sender_hook_kwargs
+            if turn_sender_hook_kwargs()["sender_id"] != str(getattr(followup_source, "user_id", None) or ""):
+                return {"unknown_author": True}
+        author = event_plugin_author(event)
+        if author is None:
+            return {}
+        return {"plugin_author": author}
 
     async def _run_agent(
         self, message: str, context_prompt: str, history: list[dict[str, Any]],
@@ -1572,7 +1607,8 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                 "Interrupt recursion depth %d reached for session %s — "
                 "queueing message instead of recursing.", _interrupt_depth, session_key,
             )
-            self._requeue_at_depth_cap(session_key, source, pending_event, pending)
+            self._requeue_at_depth_cap(
+                session_key, source, pending_event, pending, unattributed=bool(result.get("interrupted")))
             return turn_ctx.result_holder[0] or {"final_response": response, "messages": history}
 
         # Interrupted: discard the response ("Operation interrupted." is noise).
@@ -1634,6 +1670,8 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             next_channel_prompt = turn_ctx.channel_prompt
             with self._follow_up_turn_event(next_source, session_key, source, None, pending) as (_hook_adapter, _turn_event):  # ty: ignore[missing-attribute]  # GatewayRunner mixin
                 pass  # no text to prepare: the claim is for the turn's processing hooks
+        from gateway.session_context import bind_followup_turn_sender
+        bind_followup_turn_sender(pending_event, next_source, bool(result.get("interrupted")))
 
         # Clear the prior turn's streaming-TTS completion marker so the recursive turn isn't suppressed (#60671).
         _clear_adapter = self._delivery_adapter_for(source)
@@ -1678,7 +1716,10 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                     persist_user_message=next_persist_message, persist_user_display_kind=next_display_kind,
                     reply_expected=next_reply_expected, persist_user_display_metadata={
                         **display_metadata_for_event(pending_event),
-                        **reply_expected_metadata(next_reply_expected), **diagnostic_metadata(pending_event)} or None,
+                        **reply_expected_metadata(next_reply_expected), **diagnostic_metadata(pending_event),
+                        **sender_metadata(pending_event, next_source), **plugin_author_metadata(pending_event)} or None,
+                    # The author rides the queued event itself, never next_source's human.
+                    **self._plugin_author_turn_kwargs(pending_event, next_source),
                 )
         except asyncio.CancelledError:
             await _run_followup_processing_hook(
@@ -1957,6 +1998,8 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         reply_expected: Optional[bool] = None,
         scheduled_heartbeat: bool = False,
         title_user_message: Optional[str] = None,
+        plugin_author: Optional[Any] = None,
+        unknown_author: bool = False,
     ) -> dict[str, Any]:
         """Run the agent; returns the full run_conversation result dict.
 
@@ -1999,6 +2042,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             persist_user_display_kind=persist_user_display_kind,
             reply_expected=reply_expected,
             persist_user_display_metadata=persist_user_display_metadata, scheduled_heartbeat=scheduled_heartbeat,
+            plugin_author=plugin_author, unknown_author=unknown_author,
             voice_turn=str(getattr(message_type, "value", message_type) or "").lower() == "voice",
         )
         _status_thread_metadata = self._run_agent_bind_turn_wiring(

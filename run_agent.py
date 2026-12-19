@@ -107,7 +107,8 @@ from tools.context import set_interrupt as _set_interrupt
 from browser.session_lifecycle import cleanup_browser
 from tools.connectors.turn import agent_connection_surface, scoped_connection_surface
 
-from agent.memory_provider import is_trivial_prompt
+from agent.memory_provider import is_trivial_prompt, recall_query_text
+from session_rules.turns import flatten_message_text
 from agent.client_lifecycle import ClientLifecycleMixin
 from agent.stream_delivery import StreamDeliveryMixin
 from agent.status_output import StatusOutputMixin
@@ -439,6 +440,7 @@ class AIAgent(
         self._compaction_prompt_drift_logged = False
         # Who wrote the current turn. build_turn_context() sets it at the start of every turn.
         self._turn_author = None
+        self._recall_scope = None  # agent/recall_scope.py; set per turn by the gateway or cron
         # Provider hooks that failed in the old session (agent.provider_route_hooks) are asked again.
         self._provider_hook_failures = set()
         # True for the first API call of a user turn, False for tool-loop follow-ups (provider request_headers).
@@ -963,8 +965,11 @@ class AIAgent(
                 sync_kwargs["turn_author"] = turn_author
             self._memory_manager.sync_all(user_text, response_text, **sync_kwargs)
             # Sibling of the build_turn_context() prefetch gate: don't key recall on zero-signal prompts.
-            if not is_trivial_prompt(user_text):
-                self._memory_manager.queue_prefetch_all(user_text, session_id=self.session_id or "")
+            # Same query as the sync prefetch: the turn's own text (no "[N images]" log marker, which
+            # would sit in front of the speaker tag), minus speaker tags.
+            recall_query = recall_query_text(flatten_message_text(original_user_message))
+            if not is_trivial_prompt(recall_query):
+                self._memory_manager.queue_prefetch_all(recall_query, session_id=self.session_id or "")
         except Exception:
             pass
 

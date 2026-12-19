@@ -10,6 +10,7 @@ predicate.
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 import time
@@ -77,6 +78,7 @@ def test_serve_auto_archive_defers_to_a_live_gateway_for_the_profile(archive_pro
     holder = subprocess.Popen(
         [sys.executable, str(entrypoint), str(lock_path), "gateway", "run"],
         stdout=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True,
+        env={**os.environ, "HERMES_HOME": str(tmp_path)},  # fork: a bare argv belongs to its launch home
     )
     stdout = holder.stdout
     assert stdout is not None
