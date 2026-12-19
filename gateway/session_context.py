@@ -62,10 +62,13 @@ _SESSION_HISTORY_DELIVERY = ContextVar("HERMES_SESSION_HISTORY_DELIVERY", defaul
 # contexts keep the same object), so a sender folded into the running turn (steer, redirect) can
 # downgrade it mid-run. Not in _VAR_MAP: no env fallback, no export to child processes.
 class _TurnSender:
-    __slots__ = ("__weakref__", "role", "sender_id")
+    __slots__ = ("__weakref__", "role", "sender_id", "requester")
 
     def __init__(self, role: str, sender_id: str):
         self.role, self.sender_id = role, sender_id
+        # False for a turn nobody asked for (a gateway-made wake or notice): it keeps its routing and
+        # tool-hook sender but is no person's request (:func:`turn_requester_id`).
+        self.requester = True
 
 
 _TURN_SENDER: ContextVar[Any] = ContextVar("HERMES_TURN_SENDER", default=_UNSET)
@@ -264,6 +267,45 @@ def rebind_turn_sender(sender_role: str = "", sender_id: str = "") -> None:
     if isinstance(holder, _TurnSender):
         holder.role = sender_role if sender_role in _SENDER_ROLES else ""
         holder.sender_id = str(sender_id or "")
+        holder.requester = True
+
+
+def event_has_no_requester(event: Any) -> bool:
+    """True for a turn the gateway or a plugin made itself (``internal``: a wake after a background job, a
+    notice, a heartbeat, a plugin-authored message): it is routed like the chat it belongs to, but no person
+    typed it, so no person is its requester."""
+    return event is not None and getattr(event, "internal", False) is True
+
+
+def bind_turn_requester(event: Any) -> None:
+    """Record whether THIS context's turn is a person's request (see :func:`event_has_no_requester`)."""
+    holder = _TURN_SENDER.get()
+    if isinstance(holder, _TurnSender):
+        holder.requester = not event_has_no_requester(event)
+
+
+def turn_requester_id() -> str | None:
+    """The id of the one person whose request the bound turn is, for crediting what the turn creates (a
+    scheduled job's creator): the turn's CURRENT trusted sender, never the turn's opener. ``""`` when the turn
+    has no single known requester: another sender's text was folded in, interrupt text of unknown origin
+    joined, or nobody asked (a gateway-made turn). ``None`` when no gateway turn is bound here at all (CLI,
+    a process-env session), where callers keep their own rule."""
+    holder = _TURN_SENDER.get()
+    if not isinstance(holder, _TurnSender):
+        return None
+    return holder.sender_id if holder.requester else ""
+
+
+def turn_sender_is(source: Any) -> bool:
+    """Whether the bound turn's trusted sender is still positively *source*'s user: a non-empty id that
+    equals the source's, and the same role. Anything else (no turn bound, an id cleared by a fold or an
+    interrupt, a source without an id, a role that no longer agrees) is not."""
+    holder = _TURN_SENDER.get()
+    if not isinstance(holder, _TurnSender) or not holder.sender_id:
+        return False
+    role = str(getattr(source, "sender_role", None) or "")
+    return (holder.sender_id == str(getattr(source, "user_id", None) or "")
+            and holder.role == (role if role in _SENDER_ROLES else ""))
 
 
 def _downgrade(holder: "_TurnSender") -> None:
@@ -286,6 +328,7 @@ def bind_followup_turn_sender(pending_event: Any, source: Any, interrupted: bool
     clear_trusted_ingress()
     if pending_event is not None:
         rebind_turn_sender(**turn_sender_vars(None, pending_event, source=source))
+        bind_turn_requester(pending_event)
     elif interrupted:
         downgrade_turn_sender()
 

@@ -250,9 +250,20 @@ def _is_shared_chat_approval_context() -> bool:
     sessions are not messaging chats; cron and unattended platforms keep their own modes."""
     if _get_session_platform().strip().lower() in _NOT_A_MESSAGING_CHAT:
         return False
-    if _session_env("HERMES_SESSION_CHAT_TYPE").strip().lower() == "dm":
+    if _is_one_to_one_chat():
         return False
     return _get_shared_chat_approval_mode() == "deny"
+
+
+def _is_one_to_one_chat() -> bool:
+    """Whether the bound messaging chat is positively one-to-one. The chat type must say ``dm``; on Slack
+    that is not enough, because the adapter types a group DM (``mpim``) as ``dm`` too: there the chat id must
+    also be a one-to-one IM's (``D…``). Missing or conflicting evidence is not one-to-one."""
+    if _session_env("HERMES_SESSION_CHAT_TYPE").strip().lower() != "dm":
+        return False
+    if _get_session_platform().strip().lower() == "slack":
+        return _session_env("HERMES_SESSION_CHAT_ID").strip().startswith("D")
+    return True
 
 
 def _no_user_can_answer() -> bool:

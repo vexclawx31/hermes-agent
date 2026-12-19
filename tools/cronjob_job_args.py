@@ -73,7 +73,19 @@ def _changer_from_context() -> dict[str, str]:
     platform = bound("HERMES_SESSION_PLATFORM")
     if not platform:
         return {"platform": "local", "user_id": ""}
-    return {"platform": platform, "user_id": bound("HERMES_SESSION_USER_ID")}
+    return {"platform": platform, "user_id": _requester_id(bound("HERMES_SESSION_USER_ID"))}
+
+
+def _requester_id(session_user_id: str) -> str:
+    """Who a job made or changed in this turn is credited to. *session_user_id* is the user of the message
+    that OPENED the turn; it stays bound when another person's message is folded into the turn and when the
+    gateway starts a turn itself, so it alone would credit a member's or nobody's request to the opener (and
+    a plugin that trusts a job by its creator would follow). In a gateway turn the credit goes to the turn's
+    current trusted sender, and to nobody when that is not one known person. Outside a gateway turn the
+    session's user stands, as before."""
+    from gateway.session_context import turn_requester_id
+    requester = turn_requester_id()
+    return session_user_id if requester is None else requester
 
 
 def _origin_from_env(
@@ -120,7 +132,9 @@ def _origin_from_env(
         "platform": origin_platform, "chat_id": origin_chat_id,
         "chat_name": get_session_env("HERMES_SESSION_CHAT_NAME") or None, "thread_id": thread_id,
         # Lets a delivery mirror resolve the participant's session in per-user-isolated groups.
-        "user_id": get_session_env("HERMES_SESSION_USER_ID") or None,
+        # Also the job's creator for plugins that trust a job by who made it: never the turn's opener
+        # when the turn is no longer that one person's request (see _requester_id).
+        "user_id": _requester_id(get_session_env("HERMES_SESSION_USER_ID") or "") or None,
         # Workspace/server scope (Slack team, Discord guild...): Slack session keys embed it,
         # so a continuable cron seed built without it would never resolve a scoped reply.
         "scope_id": get_session_env("HERMES_SESSION_SCOPE_ID") or None,
