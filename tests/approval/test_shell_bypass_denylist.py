@@ -48,7 +48,8 @@ class TestCommandNameObfuscation:
     def test_obfuscated_command_name_is_flagged(self, cmd):
         dangerous, _key, desc = detect_dangerous_command(cmd)
         assert dangerous is True, f"obfuscated rm bypass was not caught: {cmd!r}"
-        assert "delete" in desc
+        from approval.detection.patterns import detect_dangerous_keys
+        assert any("delete" in key for key in detect_dangerous_keys(cmd))  # fork: sudo may be named first
 
 
     @pytest.mark.parametrize(

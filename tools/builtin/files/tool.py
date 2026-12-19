@@ -20,7 +20,7 @@ from contextlib import ExitStack
 from pathlib import Path, PurePath, PurePosixPath
 from typing import Any, Optional
 
-from agent.file_safety import get_nt_namespace_error, get_read_block_error, is_blocked_device_path
+from agent.file_safety import get_nt_namespace_error, get_read_block_error, identity_batch, is_blocked_device_path
 from tools.results import GUARDRAIL_REFUSAL_KEY
 from tools.user_device.routes import current_machine_shell
 from tools.builtin.files.v4a import PATCH_SHAPE_ERROR, PatchShape, patch_shape
@@ -270,12 +270,13 @@ def _filter_read_blocked_search_results(result, task_id: str = "default") -> int
             return False
         return True
 
-    if getattr(result, "matches", None):
-        result.matches = [m for m in result.matches if _allowed(m.path)]
-    if getattr(result, "files", None):
-        result.files = [f for f in result.files if _allowed(f)]
-    if getattr(result, "counts", None):
-        result.counts = {f: c for f, c in result.counts.items() if _allowed(f)}
+    with identity_batch():  # the denied stores are stat'ed once for the whole result set, not per hit
+        if getattr(result, "matches", None):
+            result.matches = [m for m in result.matches if _allowed(m.path)]
+        if getattr(result, "files", None):
+            result.files = [f for f in result.files if _allowed(f)]
+        if getattr(result, "counts", None):
+            result.counts = {f: c for f, c in result.counts.items() if _allowed(f)}
     return omitted
 
 

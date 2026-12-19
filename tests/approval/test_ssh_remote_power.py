@@ -28,7 +28,6 @@ def test_remote_power_command_prompts_without_the_local_floor(command):
 
 
 @pytest.mark.parametrize("command", [
-    f"ssh pc 'sudo -n -l /usr/bin/systemctl {_PO}'",
     f"ssh pc 'journalctl -b -1 | grep -i {_R}'",
     f"ssh pc 'systemctl status {_R}.target'",
     f"echo ssh pc {_R}",
@@ -40,3 +39,9 @@ def test_remote_power_command_prompts_without_the_local_floor(command):
 ])
 def test_remote_checks_and_mentions_do_not_prompt(command):
     assert detect_dangerous_command(command)[0] is False
+
+
+def test_listing_sudo_privileges_prompts_as_sudo_not_as_power():
+    """Fork: ``sudo -l`` is a gated sudo form everywhere; it is not mistaken for a power command."""
+    flagged, _, description = detect_dangerous_command(f"ssh pc 'sudo -n -l /usr/bin/systemctl {_PO}'")
+    assert flagged and description.startswith("sudo with ") and description != _DESCRIPTION

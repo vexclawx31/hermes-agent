@@ -1,8 +1,9 @@
 """File passthrough registry for remote terminal backends (Docker, Modal, SSH).
 
 Sandboxes start with no host files; this module tells them which credential files
-(skill ``required_credential_files`` + ``terminal.credential_files`` config), skill
-dirs, and host cache dirs to mount or sync in, at creation and before each command.
+(``terminal.credential_files`` config; skill ``required_credential_files`` are only
+checked against it), skill dirs, and host cache dirs to mount or sync in, at creation
+and before each command.
 """
 
 from __future__ import annotations
@@ -12,7 +13,6 @@ import os
 import posixpath
 import stat
 import time
-from contextvars import ContextVar
 from pathlib import Path
 from typing import Callable, Dict, Iterator, List, Optional, Tuple
 
@@ -35,20 +35,11 @@ logger = logging.getLogger(__name__)
 # relative to HERMES_HOME; master stores (.env, auth.json, mcp-tokens/) must never appear here.
 _MOUNTABLE_SERVICE_TOKENS = frozenset({"google_token.json", "google_client_secret.json"})
 
-# Session-scoped registry; ContextVar prevents cross-session bleed in the gateway.
-_registered_files_var: ContextVar[dict[str, str]] = ContextVar("_registered_files")
-
-# Cache for config-based file list, one entry per profile home (tests reset it).
-_config_files: dict[str, list[dict[str, str]]] = {}
+# Normalized ``terminal.credential_files`` names, one entry per profile home (tests reset it).
+# Only successful config reads are cached; the files themselves are checked whenever mounts are built.
+_config_files: dict[str, list[str]] = {}
 # Reused across calls so sanitized skill copies don't accumulate.
 _safe_skills_tempdir: Path | None = None
-
-
-def _get_registered() -> dict[str, str]:
-    val = _registered_files_var.get(None)
-    if val is None:
-        _registered_files_var.set(val := {})
-    return val
 
 
 def _mount(host_path: Path | str, container_path: str) -> dict[str, str]:
@@ -134,12 +125,13 @@ def _is_agent_state(rel_parts: tuple[str, ...]) -> bool:
         rel_path == p or rel_path.startswith(p + "/") for p in (s.lower() for s in SKILL_UNMOUNTABLE_SUBPATHS))
 
 
-def register_credential_file(relative_path: str, container_base: str = "/root/.hermes") -> bool:
-    """Register a HERMES_HOME-relative credential file for mounting; True if it exists and was registered.
+def _checked_skill_file(relative_path: str) -> Optional[Path]:
+    """The contained, existing, non-master-store host file for *relative_path*, or None.
 
     Rejects absolute paths and traversal out of HERMES_HOME. Containment alone is not
     enough: HERMES_HOME holds the MASTER stores (``.env``, ``auth.json``, ``mcp-tokens/``),
-    which are refused via the canonical read deny-list so the mount surface cannot hand a
+    which are refused via the canonical read deny-list (matched by spelling and by on-disk
+    identity, so case variants on macOS are caught) so the mount surface cannot hand a
     skill what the read surface denies. Fails CLOSED (logged) if the guard is unavailable or raises.
     """
     resolved = _contained_host_path(
@@ -147,84 +139,137 @@ def register_credential_file(relative_path: str, container_base: str = "/root/.h
         "credential_files: rejected absolute path %r (must be relative to HERMES_HOME)",
         "credential_files: rejected path traversal %r (%s)")
     if resolved is None:
-        return False
+        return None
     if not resolved.is_file():
         logger.debug("credential_files: skipping %s (not found)", resolved)
-        return False
+        return None
     if not _read_guard_allows_mount(relative_path, resolved, get_hermes_home(), _SKILL_REFUSALS):
-        return False
+        return None
     # Both spellings: the declared one (a protected name that is a symlink elsewhere is still
     # protected) and the resolved file the upload reads.
     if (_is_agent_state(Path(os.path.normpath(relative_path)).parts)
             or _is_agent_state(resolved.relative_to(get_hermes_home().resolve()).parts)):
         logger.warning("credential_files: refused %r — Hermes agent state is not a skill credential file", relative_path)
-        return False
-
-    container_path = f"{container_base.rstrip('/')}/{relative_path}"
-    _get_registered()[container_path] = str(resolved)
-    logger.debug("credential_files: registered %s -> %s", resolved, container_path)
-    return True
+        return None
+    return resolved
 
 
 def register_credential_files(entries: list, container_base: str = "/root/.hermes") -> list[str]:
-    """Register skill-frontmatter entries (str or dict with ``path``); return missing paths."""
+    """Check skill-frontmatter entries (str or dict with ``path``); return the ones the skill won't get.
+
+    A skill can't authorize its own mounts: skills are written by the agent itself (``skill_manage``) or
+    installed from the hub, and any HERMES_HOME file outside the master-store deny-list (``state.db``,
+    ``config.yaml``, a CLI's token cache) would otherwise be bind-mounted into the sandbox the skill's
+    code runs in. On a sandboxed backend only paths the operator lists in ``terminal.credential_files``
+    are available; they're checked again whenever mounts are built (see ``get_credential_file_mounts``).
+    Anything else is reported back so the skill shows setup-needed. The local backend registers nothing
+    and reports what it always did: absent, absolute, escaping and master-store paths.
+    """
+    local = _terminal_backend() in ("local", "")
+    home = get_hermes_home()
+    authorized = set(_config_authorized_paths())
     missing = []
     for entry in entries:
         if isinstance(entry, dict):
             entry = entry.get("path") or entry.get("name") or ""
         elif not isinstance(entry, str):
             continue
-        rel_path = entry.strip()
-        if rel_path and not register_credential_file(rel_path, container_base):
+        if not entry.strip():
+            continue
+        if local:  # main's checks and spelling, without registering: nothing is mounted locally
+            if _checked_skill_file(entry.strip()) is None:
+                missing.append(entry.strip())
+            continue
+        rel_path = posixpath.normpath(entry.strip())  # one spelling, matching the config side
+        if rel_path not in authorized:
+            logger.warning("credential_files: %r is not available in the sandbox — list it in "
+                           "terminal.credential_files", rel_path)
+            missing.append(rel_path)
+        elif _checked_config_file(rel_path, home) is None:
             missing.append(rel_path)
     return missing
 
 
-def _load_config_files() -> list[dict[str, str]]:
-    """Load ``terminal.credential_files`` from config.yaml (cached per profile home: the
-    multiplexed gateway must never mount the launch profile's credential files into a
-    secondary profile's sandbox)."""
+def _is_relative_inside(rel: str) -> bool:
+    from pathlib import PureWindowsPath
+    return (bool(rel) and "\x00" not in rel and not posixpath.isabs(rel) and rel != ".." and not rel.startswith("../")
+            and not PureWindowsPath(rel).anchor)  # no drive letter or UNC share either
+
+
+def _config_authorized_paths() -> list[str]:
+    """Normalized HERMES_HOME-relative paths from ``terminal.credential_files`` (cached per profile home:
+    the multiplexed gateway must never mount the launch profile's files into a secondary profile's sandbox).
+    Only the names are cached; the files themselves are checked whenever mounts are built."""
     from hermes_constants import hermes_home_key
     home_key = hermes_home_key()
     cached = _config_files.get(home_key)
     if cached is not None:
         return cached
-
-    result: list[dict[str, str]] = []
+    result: list[str] = []
     try:
+        from hermes_cli.config import read_raw_config
+        from hermes_cli.config_effective import load_user_config_effective
+        from hermes_cli.config_read_errors import FailedConfigRead
+        raw = read_raw_config()
+        if isinstance(raw, FailedConfigRead):
+            # read_raw_config doesn't raise on an unreadable or half-written config.yaml; it serves an
+            # empty fallback. Same rule as an exception: no mounts now, and no cache, so the next call retries.
+            logger.warning("Could not read terminal.credential_files from config: %s", raw.read_error)
+            return []
         # Effective user config: an administrator may pin the mount list in the managed
         # scope (/etc/hermes/config.yaml), which read_raw_config() does not see.
-        from hermes_cli.config_effective import load_user_config_effective
-        hermes_home = get_hermes_home()
         cred_files = cfg_get(load_user_config_effective(), "terminal", "credential_files")
         for item in cred_files if isinstance(cred_files, list) else []:
-            rel = item.strip() if isinstance(item, str) else ""
-            if not rel:
+            rel = posixpath.normpath(item.strip()) if isinstance(item, str) and item.strip() else ""
+            if not _is_relative_inside(rel):
+                if rel:
+                    logger.warning("credential_files: rejected config path %r (must be relative to HERMES_HOME)", rel)
                 continue
-            resolved_path = _contained_host_path(
-                rel, hermes_home,
-                "credential_files: rejected absolute config path %r",
-                "credential_files: rejected config path traversal %r (%s)")
-            # Config/managed mounts must honor the same master-store read guard as
-            # skill registrations: containment alone does not protect auth.json.
-            if (resolved_path is not None and resolved_path.is_file()
-                    and _read_guard_allows_mount(rel, resolved_path, hermes_home, _CONFIG_REFUSALS)):
-                result.append(_mount(resolved_path, f"/root/.hermes/{rel}"))
+            if rel not in result:
+                result.append(rel)
     except Exception as e:
+        # Not cached: one transient read failure must not drop the operator's mounts for the process.
         logger.warning("Could not read terminal.credential_files from config: %s", e)
-
+        return []
     _config_files[home_key] = result
     return result
 
 
+def _checked_config_file(rel: str, hermes_home: Path) -> Optional[Path]:
+    """The host file for an authorized entry, or None. Checked on every call, so a file created after
+    startup is picked up and a later swap is caught: the path must resolve to exactly HERMES_HOME/<rel>
+    (no symlink in any component), be a regular file, and pass the master-store deny-list (fails closed).
+    Docker binds the file when the container is created, so there a file created later needs a container
+    recreate; file-sync backends re-check on every sync. A hardlinked file (more than one link) is refused,
+    since it could be another store under an authorized name. The operator must still authorize only files the
+    agent can't write: this check narrows, but doesn't remove, the window between it and the mount."""
+    expected = hermes_home.resolve() / rel
+    try:
+        if (hermes_home / rel).resolve(strict=True) != expected or not expected.is_file():
+            return None
+        if expected.stat().st_nlink != 1:
+            logger.warning("credential_files: refused config entry %r — hardlinked file", rel)
+            return None
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if not _read_guard_allows_mount(rel, expected, hermes_home, _CONFIG_REFUSALS):
+        return None
+    return expected
+
+
+def _load_config_files() -> list[dict[str, str]]:
+    """Config-authorized credential files that currently pass the checks, as mount dicts."""
+    home = get_hermes_home()
+    return [_mount(path, f"/root/.hermes/{rel}") for rel in _config_authorized_paths()
+            if (path := _checked_config_file(rel, home)) is not None]
+
+
 def get_credential_file_mounts() -> list[dict[str, str]]:
-    """Skill-registered + config credential files as ``host_path``/``container_path`` dicts (re-checked for existence)."""
-    mounts = {cp: hp for cp, hp in _get_registered().items() if Path(hp).is_file()}
-    for entry in _load_config_files():
-        cp, hp = entry["container_path"], entry["host_path"]
-        if cp not in mounts and Path(hp).is_file():
-            mounts[cp] = hp
-    return [_mount(hp, cp) for cp, hp in mounts.items()]
+    """Config-authorized credential files as ``host_path``/``container_path`` dicts (re-checked on each call).
+
+    ``terminal.credential_files`` is the only source: skills can't register mounts of their own
+    (see :func:`register_credential_files`)."""
+    return _load_config_files()
 
 
 # --- Skills directory mounts ---
@@ -473,5 +518,6 @@ def iter_cache_files(container_base: str = "/root/.hermes") -> list[dict[str, st
 
 
 def clear_credential_files() -> None:
-    """Reset the skill-scoped registry (e.g. on session reset)."""
-    _get_registered().clear()
+    """Drop the cached ``terminal.credential_files`` names (e.g. on session reset), so the next
+    mount build re-reads config.yaml."""
+    _config_files.clear()

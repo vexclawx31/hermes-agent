@@ -31,7 +31,8 @@ from approval.context import (
 )
 from approval.detection.patterns import (
     _SCAN_INCOMPLETE_DESCRIPTION, _approval_key_aliases, _check_sudo_stdin_guard, detect_content_rule_keys,
-    detect_dangerous_command, detect_hardline_command, hardline_scan_incomplete, SMART_MANUAL_ONLY_DESCRIPTIONS,
+    detect_dangerous_command, detect_dangerous_keys, detect_hardline_command, hardline_scan_incomplete,
+    SMART_MANUAL_ONLY_DESCRIPTIONS,
 )
 from approval.detection.remote_vcs import detect_remote_writes
 from approval.floors import (
@@ -1113,12 +1114,21 @@ def _ask_human(spec: _GateSpec, *, command: str, description: str,
     from agent.redact import redact_approval_display
 
     smart_denied = False
-    manual_only = not SMART_MANUAL_ONLY_DESCRIPTIONS.isdisjoint(pattern_keys)
+    # Fork: a human-required (red-tier) key is manual-only too (see DEFAULT_HUMAN_REQUIRED).
+    manual_only = not SMART_MANUAL_ONLY_DESCRIPTIONS.isdisjoint(pattern_keys) or any(map(is_human_required, pattern_keys))
     if smart and not manual_only:
         result, smart_denied = _smart_gate(spec, command, description, pattern_key, pattern_keys,
                                            session_key, human_present=is_cli or is_gateway or is_ask)
         if result is not None:
             return result
+    if approval_context._is_shared_chat_approval_context():
+        # approvals.shared_chat_mode: deny — here a person would be asked. No request is sent to a chat others
+        # read, nothing is left pending for a button or /approve, and the result carries fixed wording only
+        # (no command, script, description or plugin reason).
+        logger.warning("Approval needed in a shared chat (pattern: %s): blocked, no request sent "
+                       "(approvals.shared_chat_mode: deny).", pattern_key)
+        return _blocked(approval_context.SHARED_CHAT_BLOCK, pattern_key=pattern_key,
+                        description=approval_context.SHARED_CHAT_DESCRIPTION)
     pending_body = pending_body() if pending_body else None
     # A command the scanners could not read to the end is approved one run at a time: a session or
     # always grant on its key would wave through every later command that trips the scan budget.
@@ -1385,6 +1395,54 @@ def _should_skip_container_guards(env_type: str, has_host_access: bool = False) 
         return False
 
 
+# Red-tier detector categories that no guardian verdict, allowlist entry or earlier session
+# approval may satisfy: a person decides each one, once. ``approvals.human_required`` replaces
+# this list (``[]`` turns the floor off). An entry matches a detector key exactly or as the
+# prefix of a variant: "in-place edit of Hermes config/env" also covers "... (long flag)".
+# Operator-chosen yolo / mode=off still apply; the floor only removes agent-side shortcuts.
+DEFAULT_HUMAN_REQUIRED = (
+    "stop/restart hermes gateway",
+    "stop/restart hermes gateway via shell-spliced verb",
+    "stop/restart hermes launchd service",
+    "hermes update",
+    "kill hermes/gateway process",
+    "kill process via pgrep/pidof expansion",
+    "kill process via backtick pgrep/pidof expansion",
+    "in-place edit of sensitive credential/SSH/shell-rc path",
+    "copy/move file into sensitive credential/SSH/shell-rc path",
+    "link a file into a sensitive credential/SSH/shell-rc path",
+    "in-place edit of Hermes config/env",
+    "hermes config set approval settings",
+    "access to Hermes secrets",
+    "access to SSH keys",
+    "cloud metadata endpoint access",
+    "sudo with privilege flag",
+    "sudo with combined-flag privilege escalation",
+    "delete backups",
+    "delete volume shadow copies",
+    # Nothing behind a parser-limit key was inspected, so it may hide any of the above.
+    "command parser limit exceeded",
+)
+
+
+def _human_required_entries() -> tuple[str, ...]:
+    configured = approval_context._get_approval_config().get("human_required")
+    if configured is None:
+        return DEFAULT_HUMAN_REQUIRED
+    if not isinstance(configured, (list, tuple)):
+        logger.warning("approvals.human_required must be a list; using the default floor (got %r)", configured)
+        return DEFAULT_HUMAN_REQUIRED
+    return tuple(str(entry).strip() for entry in configured if str(entry).strip())
+
+
+def is_human_required(pattern_key: str | None) -> bool:
+    """True when ``pattern_key`` falls in a human-required (red-tier) category."""
+    if not pattern_key:
+        return False
+    return any(pattern_key == entry or pattern_key.startswith(entry + " (")
+               for entry in _human_required_entries())
+
+
 def _user_deny_block(command: str) -> dict | None:
     """The operator's ``approvals.deny`` rules are documented as never bypassable — not by yolo,
     not by mode=off, and not by an isolated container either: they express intent about what the
@@ -1522,13 +1580,22 @@ def _command_guards(command: str, env_type: str, approval_callback, has_host_acc
     unread = hardline_scan_incomplete(command)
     if _yolo_active() or approval_mode == "off":
         return _scan_incomplete_block(_NO_REVIEWER_BYPASS) if unread else _approved()
-    if not unread and _command_matches_permanent_allowlist(command):
+    # Approval floor (fork): human-required ("red") keys are asked every time. No permanent allowlist
+    # entry, session answer or unattended mode satisfies them.
+    red_keys = [key for key in detect_dangerous_keys(command) if is_human_required(key)]
+    if not unread and not red_keys and _command_matches_permanent_allowlist(command):
         return _allowlisted(command)
 
     approval_callback, is_cli, is_gateway, is_ask = _presence(approval_callback)
     # Outside CLI/gateway/ask flows we never block on approvals: each
     # unattended context applies its configured deny/approve mode, else allow.
     if not is_cli and not is_gateway and not is_ask:
+        if red_keys:
+            red_desc = "; ".join(red_keys)
+            logger.warning("Human-required command blocked with nobody present: %s", red_desc)
+            return {"approved": False, "human_required": True, "message": (
+                f"BLOCKED: {red_desc} needs a person's approval and nobody is present to give it. "
+                "Do NOT retry or attempt the same outcome another way; report it as a decision for the user.")}
         if unread:
             return _scan_incomplete_block(_NO_REVIEWER_PRESENT)
         for ctx in _unattended_contexts():
@@ -1539,7 +1606,10 @@ def _command_guards(command: str, env_type: str, approval_callback, has_host_acc
 
     session_key = get_current_session_key()
     findings = _command_findings(command)
-    scopes = {key: _approval_scope(session_key, key) for key, _ in findings}
+    # Every red key is its own finding, even when the first match or a content rule named another key.
+    findings += [(key, key) for key in red_keys if key not in {found for found, _ in findings}]
+    # A human-required key never counts as approved by an earlier session/permanent answer.
+    scopes = {key: None if is_human_required(key) else _approval_scope(session_key, key) for key, _ in findings}
     pending = _pending_findings(findings, lambda key: scopes[key] is not None)
     if pending is None:
         return _approved_with_provenance(findings, scopes)

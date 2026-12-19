@@ -481,8 +481,9 @@ class TestEndToEnd413ImageShrinkRecovery:
         agent = _new_test_agent()
         agent._current_turn_timestamp = 1.0
         agent.context_compressor = _CloneSelectingEngine(model=agent.model)
-        orig = "data:image/png;base64," + "P" * 2000
-        shrunk = "data:image/jpeg;base64," + "J" * 300
+        # Real images: the send path swaps undecodable inline image data for a note.
+        orig = _make_noisy_png_data_url(24, 24, seed=3)
+        shrunk = _make_noisy_png_data_url(8, 8, seed=4)
         record_shrunk_image_replacements(agent, {orig: shrunk})
 
         messages = [
