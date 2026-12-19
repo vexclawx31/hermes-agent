@@ -2572,8 +2572,10 @@ def _relay_sync_completion(
     api_mode: str | None = None, create: Callable[[dict[str, Any]], Any] | None = None,
 ) -> Any:
     from agent.auxiliary_wire import prepare_chat_messages, relay_chat_metadata
+    from agent.redact import redact_provider_payload
 
     kwargs = prepare_chat_messages(client, kwargs)
+    kwargs = redact_provider_payload(kwargs)
     # The progress hook is installed per TASK, so every attempt (retries, recovery rungs, fallbacks)
     # must stream through _create_with_progress or the compression watchdog sees silence (#98466).
     # Recovery rungs / credential retries keep the task's ``no_progress_timeout`` window; the
@@ -2615,10 +2617,12 @@ async def _relay_async_completion(
     api_mode: str | None = None, create: Callable[[dict[str, Any]], Any] | None = None,
 ) -> Any:
     from agent.auxiliary_wire import prepare_chat_messages, relay_chat_metadata
+    from agent.redact import redact_provider_payload
 
     kwargs = prepare_chat_messages(client, kwargs)
     task = (_RELAY_AUX_CALL_CONTEXT.get() or {}).get("task")
     judged: list[_ClassifiedAttempt] = []
+    kwargs = redact_provider_payload(kwargs)
     callback = _provider_callback_async(
         create or (lambda request: _acreate_with_progress(client, request, task, provider=provider or "")), judged)
     route = _relay_auxiliary_metadata(provider=provider, api_mode=api_mode)
@@ -2648,8 +2652,10 @@ def _relay_sync_stream(
     client: Any, kwargs: dict[str, Any], *, provider: str | None = None, api_mode: str | None = None
 ) -> Any:
     from agent.auxiliary_wire import prepare_chat_messages, relay_chat_metadata
+    from agent.redact import redact_provider_payload
 
     kwargs = prepare_chat_messages(client, kwargs)
+    kwargs = redact_provider_payload(kwargs)
     # The bypass runs inside the provider callback, AFTER Relay has seen (and possibly
     # rewritten) the real conversation; applying it to `kwargs` would hand Relay an empty one.
     create = lambda request: client.chat.completions.create(**bypass_chat_sdk_request_transform(request, client))
@@ -7768,6 +7774,8 @@ def call_llm(
 ) -> Any:
     """Run an auxiliary LLM request, applying the configured task limit.
     ``data_use``: requirements of the conversation data the prompt was built from; joins the session floor."""
+    from agent.redact import redact_provider_payload
+    messages = redact_provider_payload(messages)
     queue_started_at = time.monotonic()
     semaphore = _acquire_sync_aux_semaphore(task)
     if semaphore is not None:
@@ -8061,6 +8069,8 @@ async def async_call_llm(
     route_info: Optional[dict[str, str]] = None, data_use: Iterable[str] = (),
 ) -> Any:
     """Run an asynchronous auxiliary LLM request under the configured limit (``data_use``: see call_llm)."""
+    from agent.redact import redact_provider_payload
+    messages = redact_provider_payload(messages)
     semaphore = _acquire_async_aux_semaphore(task)
     if semaphore is not None:
         await semaphore.acquire()

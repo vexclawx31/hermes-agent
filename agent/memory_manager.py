@@ -247,6 +247,10 @@ class MemoryManager:
         if timeout <= 0:
             raise ValueError("external_prefetch_timeout must be positive")
         self._external_prefetch_timeout = timeout
+        # Recall scope (agent/recall_scope.py), bound per turn by bind_recall_scope().
+        self._recall_scope_enforced: bool = False
+        self._recall_scope: Any = None
+        self._recall_scope_key: tuple[bool, Optional[str]] = (False, None)
         # Captured at build time, inside the profile scope the agent is built for.
         self._home_key = hermes_home_key()
         # Single-worker background executor for end-of-turn sync/prefetch, created lazily so
@@ -340,14 +344,20 @@ class MemoryManager:
             self._has_external = True
 
         self._providers.append(provider)
+        self._route_tools(provider, schemas)
+        logger.info("Memory provider '%s' registered (%d tools)", provider.name, len(schemas))
 
-        # Core tool names are reserved: built-ins always win at agent init, so a shadowing
-        # provider tool would linger in ``_tool_to_provider`` and hijack dispatch.
-        # ``clarify``, ``delegate_task``). Reject it here, at the door, so it never enters the routing table
-        # at all — matching the built-ins-always-win invariant used by the TTS/browser/search provider
-        # registries. See #40466.
+    def _route_tools(self, provider: MemoryProvider, schemas: list) -> int:
+        """Route *provider*'s tool *schemas* in ``_tool_to_provider``; the number newly routed.
+
+        Core tool names are reserved: built-ins always win at agent init, so a shadowing
+        provider tool would linger in ``_tool_to_provider`` and hijack dispatch.
+        (``clarify``, ``delegate_task``). Reject it here, at the door, so it never enters the routing table
+        at all — matching the built-ins-always-win invariant used by the TTS/browser/search provider
+        registries. See #40466. A name another provider already routes stays with that provider."""
         from tools.toolsets import _HERMES_CORE_TOOLS
 
+        added = 0
         for raw_schema in schemas:
             schema = normalize_tool_schema(raw_schema)
             if schema is None:
@@ -360,14 +370,35 @@ class MemoryManager:
                     "rename the provider's tool to something unique.", provider.name, tool_name,
                 )
             elif tool_name in self._tool_to_provider:
-                logger.warning(
-                    "Memory tool name conflict: '%s' already registered by %s, "
-                    "ignoring from %s", tool_name, self._tool_to_provider[tool_name].name, provider.name,
-                )
+                if self._tool_to_provider[tool_name] is not provider:
+                    logger.warning(
+                        "Memory tool name conflict: '%s' already registered by %s, "
+                        "ignoring from %s", tool_name, self._tool_to_provider[tool_name].name, provider.name,
+                    )
             else:
                 self._tool_to_provider[tool_name] = provider
+                added += 1
+        return added
 
-        logger.info("Memory provider '%s' registered (%d tools)", provider.name, len(schemas))
+    def _refresh_tool_routes(self) -> None:
+        """Post-initialization registration (not ongoing schema synchronization: a later schema change without a
+        new initialize, or a withdrawn name, is not reflected). Routes tools a provider offers only once
+        initialized (e.g. the hindsight plugin's privacy tools,
+        which exist only after its privacy guard is built): ``add_provider`` read the schemas before
+        ``initialize``, while the agent's tool surface (``get_all_tool_schemas``) is read after it, so such a
+        tool was shown to the model but dispatch answered "Unknown tool" (2026-11-15). Same reserved-name and
+        conflict rules; a provider whose schemas can't be read keeps its earlier routes."""
+        for provider in list(self._providers):
+            try:
+                schemas = list(provider.get_tool_schemas())
+            except Exception as exc:  # health: allow BLE001 -- a provider's schema bug must not break agent init; logged with traceback
+                logger.warning("Memory provider '%s' tool schemas unreadable after initialize; keeping its "
+                               "earlier routes", provider.name, exc_info=exc)
+                continue
+            added = self._route_tools(provider, schemas)
+            if added:
+                logger.info("Memory provider '%s' tools after initialize: %d (+%d routed)", provider.name,
+                            len(schemas), added)
 
     @property
     def providers(self) -> list[MemoryProvider]:
@@ -386,6 +417,47 @@ class MemoryManager:
     # providers get just the user's instruction (None for a bare invocation).
     _strip_skill_scaffolding = staticmethod(extract_user_instruction_from_skill_message)
 
+    def bind_recall_scope(self, enforced: bool, scope: Any = None) -> None:
+        """Set the turn's recall scope (agent/recall_scope.py). Under enforcement only providers that
+        declare ``supports_recall_scope`` recall anything, and only when the turn has a scope; each
+        such provider is handed the scope (``bind_recall_scope``) and enforces it on every read path."""
+        key = (bool(enforced), scope.key() if scope is not None and hasattr(scope, "key") else None)
+        if key != self._recall_scope_key:
+            # Earlier turns' queued syncs ran under the old scope: they must reach the old
+            # partition before providers switch. If they can't drain, recall nothing this turn.
+            if not self.flush_pending(timeout=10.0) and enforced:
+                logger.warning("Memory sync backlog did not drain before a recall-scope change; "
+                               "withholding provider memory for this turn")
+                scope = None
+                key = (True, None)
+            self._recall_scope_key = key
+        self._recall_scope_enforced, self._recall_scope = bool(enforced), scope
+        for provider in self._providers:
+            if getattr(provider, "supports_recall_scope", False):
+                try:
+                    provider.bind_recall_scope(scope if enforced else None, enforced=bool(enforced))
+                except Exception as e:
+                    logger.warning("Memory provider '%s' bind_recall_scope failed: %s", provider.name, e)
+
+    def bind_attribution(self, enabled: bool) -> None:
+        """Tell every provider whether this turn labels authors (agent/recall_scope.py attribution)."""
+        for provider in self._providers:
+            bind = getattr(provider, "bind_attribution", None)
+            if callable(bind):
+                try:
+                    bind(bool(enabled))
+                except Exception as e:
+                    logger.warning("Memory provider '%s' bind_attribution failed: %s", provider.name, e)
+
+    def _recall_allowed(self, provider: MemoryProvider) -> bool:
+        """Whether *provider* may serve recall (prefetch, tools, pre-compress insights) this turn."""
+        if not self._recall_scope_enforced:
+            return True
+        return self._recall_scope is not None and bool(getattr(provider, "supports_recall_scope", False))
+
+    def _recall_providers(self) -> list[MemoryProvider]:
+        return [p for p in self._providers if self._recall_allowed(p)]
+
     def prefetch_all(self, query: str, *, session_id: str = "") -> str:
         """Merge non-empty prefetch context from all providers (failures are non-fatal)."""
         if self._fork_turn_hooks_suppressed():
@@ -396,6 +468,7 @@ class MemoryManager:
         clean_query = _redact_for_provider(clean_query)
         parts = self._each_provider(
             "prefetch failed (non-fatal)", lambda p: self._prefetch_provider(p, clean_query, session_id=session_id),
+            providers=self._recall_providers(),
         )
         return "\n\n".join(p for p in parts if p and p.strip())
 
@@ -468,7 +541,7 @@ class MemoryManager:
         """Queue background prefetch on all providers for the next turn (see ``sync_all``)."""
         if self._fork_turn_hooks_suppressed() or not self._cron_retention.admits_followups():
             return
-        providers = list(self._providers)
+        providers = self._recall_providers()
         clean_query = self._strip_skill_scaffolding(query) if providers else None
         if not clean_query or not self._owner_allows("queue_prefetch"):
             return
@@ -607,8 +680,9 @@ class MemoryManager:
         return True
 
     def get_all_tool_schemas(self) -> list[dict[str, Any]]:
-        """Collect deduplicated tool schemas from all providers; reserved core tool names are
-        skipped because :meth:`add_provider` refuses to route them."""
+        """Collect deduplicated tool schemas from all providers: each name only from the provider that routes
+        it (so what the model is shown is exactly what dispatch runs); reserved core tool names are skipped because
+        :meth:`add_provider` refuses to route them, and a name not routed at all is not shown."""
         from tools.toolsets import _HERMES_CORE_TOOLS
 
         schemas: list[dict[str, Any]] = []
@@ -622,7 +696,10 @@ class MemoryManager:
                         "Memory provider '%s' returned a tool schema with "
                         "no resolvable name; skipping (%r)", provider.name, raw_schema,
                     )
-                elif schema["name"] not in _HERMES_CORE_TOOLS and schema["name"] not in seen:
+                elif (schema["name"] not in _HERMES_CORE_TOOLS and schema["name"] not in seen
+                      and self._tool_to_provider.get(schema["name"]) is provider):
+                    # Only the provider that dispatch routes a name to may describe it: the model must never see
+                    # one provider's schema for a call another provider handles (PR #70 review).
                     schemas.append(schema)
                     seen.add(schema["name"])
 
@@ -640,6 +717,9 @@ class MemoryManager:
         provider = self._tool_to_provider.get(tool_name)
         if provider is None:
             return tool_error(f"No memory provider handles tool '{tool_name}'")
+        if not self._recall_allowed(provider):
+            return tool_error(f"Memory tool '{tool_name}' is unavailable: sender attribution is enforced on this "
+                              "profile and this turn has no verified recall scope, or the provider cannot honour one.")
         scope = caller_scope(self._bound_scope, f"tool {tool_name}")
         if scope is None:
             return tool_error(refused_tool_message(tool_name))
@@ -767,7 +847,7 @@ class MemoryManager:
             _without_provider_invisible_display_data(messages or []),
             _without_provider_invisible_display_data(evidence_messages),
         )
-        for provider in self._providers:
+        for provider in self._recall_providers():
             version = self._checkpoint_api_version(provider)
             if version is None:
                 version = _LEGACY_PRE_COMPRESS_API_VERSION
@@ -992,3 +1072,4 @@ class MemoryManager:
                 self._drop_provider(provider)
         self._each_provider("initialize failed", lambda p: p.initialize(session_id=session_id, **kwargs),
                             level=logging.WARNING)
+        self._refresh_tool_routes()

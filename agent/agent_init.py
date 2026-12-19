@@ -976,6 +976,11 @@ def _load_tools(agent, enabled_toolsets, disabled_toolsets):
         discover_plugins()
     except Exception:
         logger.warning("Plugin discovery failed during agent setup", exc_info=True)
+    # Fork: every process that builds an agent (gateway, managed worker, cron, CLI) loads its own plugins, so
+    # each refuses on its own when a safety hook the profile requires is missing.
+    from hermes_cli.required_hooks import required_hooks_violation
+    if violation := required_hooks_violation():
+        raise RuntimeError(f"Refusing to run: {violation}")
 
     # Capture the registry generation FIRST so a concurrent refresh can detect staleness, and the delegation
     # backend this delegate_task is built from: the session routes on it (agent/delegation_backends.py).
@@ -983,10 +988,10 @@ def _load_tools(agent, enabled_toolsets, disabled_toolsets):
     from tools.registry import registry as _snapshot_registry
     agent._tool_snapshot_generation, agent._delegation_backend = _snapshot_registry._generation, saved_backend()
     from tools import schemas as tool_schemas
-    from agent.oneshot_footprint import agent_is_oneshot
-    from tools.toolsets import agent_tool_surface, session_disabled_toolsets, tool_selection_key
-    agent._configured_disabled_toolsets, disabled_toolsets = disabled_toolsets, session_disabled_toolsets(
-        disabled_toolsets, getattr(agent, "platform", None), oneshot=agent_is_oneshot(agent))  # pin restore reads both
+    from tools.toolsets import agent_tool_surface, new_agent_disabled_toolsets, tool_selection_key
+    # pin restore reads both; the gates include the plugin toolset ceiling and the one-shot drops
+    agent._configured_disabled_toolsets, disabled_toolsets = disabled_toolsets, new_agent_disabled_toolsets(
+        agent, disabled_toolsets)
     agent.disabled_toolsets = disabled_toolsets  # so the tool_search bridge and delegate children drop them too
     agent._tool_snapshot_selection = tool_selection_key(enabled_toolsets, disabled_toolsets)  # tools[] freeze gate
     agent.tools = agent_tool_surface(agent, tool_schemas.get_tool_definitions(

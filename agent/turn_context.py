@@ -20,7 +20,7 @@ from typing import Any, Dict, List, Mapping, Optional, Tuple
 from agent.conversation_compression import recover_rotated_compression_session
 from agent.iteration_budget import IterationBudget
 from agent.memory_context import build_memory_context_block, sanitize_context
-from agent.memory_provider import is_trivial_prompt
+from agent.memory_provider import is_trivial_prompt, recall_query_text
 from session_rules.turns import VOICE_ASIDE_DISPLAY_METADATA_KEY, flatten_message_text
 from agent.lsp.deferred import forward_to_agent as forward_lsp_verdicts
 from agent.plugin_live_notes import pop_plugin_notices
@@ -692,7 +692,7 @@ _PER_TURN_RESET_STATE: tuple[tuple[str, Any], ...] = (
     ("_harness_metrics_turn", None),
     ("_iteration_budget_warning_injected", False),
     ("_run_budget_wrapup_injected", False), ("_verification_stop_nudges", 0),
-    ("_pre_verify_nudges", 0), ("_lsp_turn_end_notes", 0),
+    ("_pre_verify_nudges", 0), ("_stop_guard_nudges", 0), ("_lsp_turn_end_notes", 0),
     ("_finite_completion_rounds", 0), ("_finite_completion_timed_out", False), ("_finite_completion_deadline", None),
 )
 
@@ -1144,9 +1144,10 @@ def _memory_turn_start_and_prefetch(
             previous_message=previous_message,
         )
     ext_prefetch_cache = ""
+    _recall_query = recall_query_text(_query)
     with suppress(Exception):
-        if not is_trivial_prompt(_query):
-            ext_prefetch_cache = agent._memory_manager.prefetch_all(_query, session_id=agent.session_id) or ""
+        if not is_trivial_prompt(_recall_query):
+            ext_prefetch_cache = agent._memory_manager.prefetch_all(_recall_query, session_id=agent.session_id) or ""
     # Deterministic recall indicator via _emit_status so the model can't silently
     # drop injected memory.
     if ext_prefetch_cache:
@@ -1290,8 +1291,11 @@ def build_turn_context(
     install_safe_stdio()
 
     # Reset first: a cached gateway agent must never carry the previous turn's bot author into a human turn.
-    turn_author = parse_turn_author(turn_author)
+    turn_author = parse_turn_author(turn_author, keep_verified=True)
     agent._turn_author = turn_author
+    # Before the system prompt (built-in memory block) and any recall: bind the turn's recall scope.
+    from agent.recall_scope import apply_turn_recall_scope
+    apply_turn_recall_scope(agent)
 
     # Recover a rotated session before binding log/turn ids or copying client history so
     # everything in this turn belongs to the canonical child.
@@ -1299,6 +1303,14 @@ def build_turn_context(
     if recovered_history is not None:
         conversation_history = recovered_history
         record_data_use(data_use_requirement(recovered_history))  # the turn's floor was seeded from the stale history
+    # A conversation that began before recall-scope enforcement holds unattributed history:
+    # never replay it to the model, however the session came back (agent/recall_scope.py).
+    # Nor one that belongs to another route (resumed or branched into another audience).
+    from agent.recall_scope import session_lineage_predates_epoch, session_route_mismatch
+    _db, _sid = getattr(agent, "_session_db", None), getattr(agent, "session_id", "")
+    if conversation_history and (session_lineage_predates_epoch(_db, _sid) or session_route_mismatch(
+            _db, _sid, getattr(agent, "_gateway_session_key", None))):
+        conversation_history = []
     # After recovery, so the bot-to-bot chain is keyed by the session id this turn's sends use.
     from agent.bot_chain import on_turn_start as _bot_chain_turn_start
     _bot_chain_turn_start(agent, turn_author, persist_user_display_kind, persist_user_message or user_message)

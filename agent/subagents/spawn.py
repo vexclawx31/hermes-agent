@@ -305,10 +305,13 @@ def _build_child_agent(
         # (read inside the delegated profile scope, as the child reads it) and would die at its first
         # compaction, so it inherits the provider, scoped as a fork. Cost: one initialize() per spawn.
         from agent.conversation_compression_checkpoint import checkpoint_required_from_config
+        from hermes_cli.toolset_scope import inherited_ceiling_platform
+        from tools.toolsets import ceiling_platform_of
 
         child_checkpoint_required = checkpoint_required_from_config()
         child_persistence = _open_child_persistence(child_session_db)
-        with delegated_child_context():
+        # The child keeps its parent's plugin toolset ceiling (its own platform is "subagent").
+        with delegated_child_context(), inherited_ceiling_platform(ceiling_platform_of(parent_agent)):
             try:
                 child = AIAgent(
                     **rt, max_iterations=max_iterations, prefill_messages=getattr(parent_agent, "prefill_messages", None),

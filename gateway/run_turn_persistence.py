@@ -588,6 +588,12 @@ class GatewayTurnPersistenceMixin:
         from gateway.response_filters import persisted_user_metadata_for_event
         display_metadata = {**({"gateway_input_owner": prepared.persistence_owner} if prepared.persistence_owner else {}),
                             **persisted_user_metadata_for_event(event)}
+        # Fork (sender attribution, plugin authors): who wrote this row, display-only.
+        from gateway.sender_attribution import plugin_author_metadata, sender_metadata
+        if _sender := sender_metadata(event, getattr(event, "source", None)):
+            display_metadata = {**display_metadata, **_sender}
+        if _plugin_author := plugin_author_metadata(event):
+            display_metadata = {**display_metadata, **_plugin_author}
         if display_metadata:
             _user_entry["display_metadata"] = display_metadata
         if getattr(event, "message_id", None):
