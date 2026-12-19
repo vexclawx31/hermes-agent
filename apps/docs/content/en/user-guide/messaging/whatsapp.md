@@ -251,6 +251,60 @@ A captionless voice note can only match them with `voice_mention_patterns: true`
 voice note first (off by default: every unaddressed voice note then goes to your speech-to-text provider; the
 turn reuses that transcript).
 
+#### Per-group senders, native mentions and guest tools
+
+These keys live under `platforms.whatsapp.extra` (they are not bridged to env vars):
+
+```yaml
+platforms:
+  whatsapp:
+    enabled: true
+    extra:
+      group_policy: open             # the bridge forwards every joined group; senders are gated below
+      require_native_mention: true   # groups: only a real @mention (mentionedJid metadata) wakes the bot
+      owners: ["15550000001"]        # owner callers keep the platform toolsets
+      groups:
+        "*": {allow_from: ["15550000001"]}          # any group: owner only
+        "120363001234567890@g.us": {allow_from: ["*"], guest_toolsets: [web, vision, todo]}  # this group: any participant, its own guest kit
+      guest_toolsets: [web, vision]  # exact toolsets for every other non-owner caller
+```
+
+- `groups.<group JID | "*">.allow_from` restricts **senders** per group on top of `group_policy` (exact
+  key, then case-insensitive key, then `"*"`). With any `groups` entry configured, a group with no matching
+  entry, an empty list or a missing sender is denied, and the gateway re-checks the sender against these rules
+  instead of `WHATSAPP_ALLOWED_USERS`. DMs still use `dm_policy` / `allow_from`.
+- `require_native_mention: true` admits a group message only when the bot's own ID is in the message's
+  native mention metadata. Typed numbers, `mention_patterns`, `/commands`, replies to the bot and
+  `free_response_chats` do not wake the bot in groups. WhatsApp clients set this metadata, so it is the best
+  available signal, not cryptographic proof.
+- `owners` (a `"*"` owner never counts) separates owner callers from guests:
+  - `guest_toolsets` replaces the platform toolsets for guests. The list is exact: only the named concrete
+    toolsets — no composites, default-on plugin toolsets or MCP servers. With `owners` set and no
+    `guest_toolsets`, guests get no tools; if the WhatsApp adapter cannot be resolved, nobody gets tools.
+  - `groups.<group JID | "*">.guest_toolsets` replaces `guest_toolsets` for guests in that group only (same
+    key lookup as `allow_from`; an empty list means no tools).
+  - A group with `trust: trusted` is one shared session with a verified sender role per turn (`owner` or
+    `member`, from the sender id). Its tool schema stays the owner's for every turn and `guest_toolsets`
+    is not applied there. Members are restricted per turn at the tool boundary by a `pre_tool_call`
+    plugin, which receives the turn's `sender_role`; without one, members can call the owner's tools.
+  - Guest turns run without profile memory (MEMORY.md / USER.md) and without the external memory provider
+    (no recall, no retain), unless `memory` is in `guest_toolsets`.
+  - Owners administer slash commands in DMs and groups unless `allow_admin_from` / `group_allow_admin_from`
+    is set; guests keep `help`, `whoami` and `group_user_allowed_commands`. Matching covers phone/LID forms.
+  - Group sessions and text batches stay per participant. With `group_sessions_per_user: false`, guests are
+    denied rather than sharing the owner's transcript.
+- Poll answers to the bot's own polls (clarify-as-poll) pass the native-mention rule; sender rules still apply.
+- Messages the bridge receives as history/offline replay (`upsertType: append`) are never answered.
+
+Plugins that archive group traffic can register the observer-only `whatsapp_transport_event` hook: it fires
+for every group message the bridge forwards, **before** sender and mention gating, with a deep copy of the
+bridge payload. Callbacks run off the intake loop (bounded by `plugins.hook_callback_timeout`, at most 256
+pending), may see a message twice after a reconnect and in any order, so dedupe by `messageId`. The bot's own
+group messages are not forwarded. The bridge also exposes `GET /groups` (joined groups with participant IDs) and
+`GET /message-status/<id>` (delivery status of a message it sent, updated from server acks and per-participant group receipts: `delivery_ack`, `read`).
+
+Group history that WhatsApp syncs to the linked device (initial bootstrap, recent, or on demand) is queued by the bridge (bounded at 5000, overflow counted in `/health` `historyDropped`) and forwarded only to adapters that request `/messages?history=1`, tagged `upsertType: history`: one background archiver feeds it to observers in order, and the adapter never answers it. Poll votes and protocol messages are not archived. `POST /history-request` with `{chatId, messageId, timestampMs, fromMe, count}` asks the phone for up to 50 messages of one group older than a known message; results arrive asynchronously through the same path. The phone must be online.
+
 Then start the gateway:
 
 ```bash
@@ -425,7 +479,7 @@ When the agent calls tools (web search, file operations, etc.), WhatsApp display
 
 The Baileys-bridge adapter (bot mode) supports several native WhatsApp message types:
 
-- **Polls** — the agent can send a native WhatsApp poll (question + options) via the bridge's `/send-poll` endpoint. Poll votes flow back into the conversation.
+- **Polls** — the agent can send a native WhatsApp poll (question + options) via the bridge's `/send-poll` endpoint. Votes on such a poll don't start a turn: they reach transport observers (for example an archive plugin) only. Only votes on the agent's own clarify question (below) flow back into the conversation.
 - **Clarify questions as polls** — when the agent asks a multiple-choice clarify question, it's rendered as a native single-select poll; tapping an option answers the question. If the poll fails to send, the adapter falls back to a plain text question. Approval prompts are **never** mapped onto polls — polls are only used for genuine multiple-choice clarifies.
 - **Location pins** — the agent can send a native location pin (latitude/longitude, optional name/address) via `/send-location`, and incoming shared locations (including live locations) are delivered to the agent as location messages.
 
