@@ -295,9 +295,17 @@ def fetch_policy(home: Path) -> str:
     """``"allowed"``, ``"denied"`` (``security.allow_lazy_installs`` off, or the env opt-out) or
     ``"unreadable"`` for *home* (managed overlay applied). Nothing is fetched unless allowed, but an
     unreadable config keeps the home owed, so a repaired file is picked up. Read without binding the
-    profile: a whole-profile bind at boot would freeze the launch environment before boot sets it up."""
+    profile: a whole-profile bind at boot would freeze the launch environment before boot sets it up.
+
+    Fork: a process whose OWN profile denies fetching fetches for no other home either. The pass walks every
+    profile on the host, so one upgraded agent would otherwise install plugins into agents still on an older core."""
     if os.environ.get("HERMES_DISABLE_LAZY_INSTALLS", "").strip().lower() in ("1", "true", "yes"):
         return "denied"
+    from hermes_constants import get_process_hermes_home
+    return "denied" if _home_fetch_policy(get_process_hermes_home()) == "denied" else _home_fetch_policy(home)
+
+
+def _home_fetch_policy(home: Path) -> str:
     from gateway.config_loader import read_yaml_layers
     try:
         security = read_yaml_layers(home).get("security")
