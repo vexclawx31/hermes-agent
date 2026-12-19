@@ -497,7 +497,11 @@ def _stopped(record: dict[str, Any], entry: dict[str, Any], cause: Optional[str]
 def note_gateway_shutdown() -> int:
     """Gateway shutdown is about to stop this process's children: mark them first (in memory and on every profile's
     running records), so each reads as a restart (resumable) rather than a user stop however its run ends, a
-    SIGKILL mid-unwind included. Returns how many records were marked."""
+    SIGKILL mid-unwind included. Returns how many records were marked.
+
+    Not in another agent's store (fork): none of this process's children are recorded there, and opening it would
+    upgrade the database of an agent that may still run an older core."""
+    from hermes_cli.profiles import is_another_agents_home
     from agent.subagents.registry import _active_subagents, _active_subagents_lock
     with _active_subagents_lock:
         live = [r.get("agent") for r in _active_subagents.values()]
@@ -506,6 +510,8 @@ def note_gateway_shutdown() -> int:
             agent._delegate_stop_cause = GATEWAY_SHUTDOWN
     marked = 0
     for db in _profile_dbs():
+        if is_another_agents_home(Path(db.profile_dir)):
+            continue
         marked += _write(db, lambda ledger: ledger.mark_subagents_gateway_shutdown(owner_pid=os.getpid())) or 0
     return marked
 
