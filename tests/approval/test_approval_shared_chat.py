@@ -43,10 +43,12 @@ def chat(monkeypatch):
             for token in reversed(tokens.pop()):
                 token.var.reset(token)
 
-    def enter(chat_type, mode, approvals_mode="manual", platform="slack"):
+    def enter(chat_type, mode, approvals_mode="manual", platform="slack", chat_id=None):
+        if chat_id is None:  # a real one-to-one Slack IM has a "D…" id; everything else a channel's
+            chat_id = "D0MADEUP" if chat_type == "dm" else "C0MADEUP"
         unbind()
         tokens.append(session_context.set_session_vars(
-            platform=platform, chat_id="D0MADEUP" if chat_type == "dm" else "C0MADEUP", chat_type=chat_type, user_id="U1MADEUP", session_key=SESSION))
+            platform=platform, chat_id=chat_id, chat_type=chat_type, user_id="U1MADEUP", session_key=SESSION))
         monkeypatch.setattr(approval_context, "_get_shared_chat_approval_mode", lambda: mode)
         monkeypatch.setattr(approval_context, "_get_approval_mode", lambda: approvals_mode)
         return sent
@@ -170,3 +172,27 @@ def test_only_the_word_deny_turns_it_on(monkeypatch, value, mode):
 def test_the_fixed_wording_names_no_way_to_approve_here():
     text = approval_context.SHARED_CHAT_BLOCK
     assert "/approve" not in text and "config" not in text and "one-to-one" in text
+
+
+@pytest.mark.parametrize("chat_id", ["G0MADEUPGROUPDM", "C0MADEUP", "mpdm-a--b--c-1", "", "d0lowercase"])
+@pytest.mark.parametrize("approvals_mode", ["manual", "smart"])
+def test_a_slack_group_dm_typed_dm_is_not_one_to_one(chat, monkeypatch, chat_id, approvals_mode):
+    """The Slack adapter types a group DM (mpim) as "dm" too. Only a one-to-one IM's id ("D…") makes a Slack chat
+    one-to-one; a "dm" type with any other id, or none, is a shared chat (found after r42)."""
+    sent = chat("dm", "deny", approvals_mode, chat_id=chat_id)
+    monkeypatch.setattr(approval_mod, "_smart_verdict", lambda *a, **k: "escalate")
+    result = approval_mod.check_all_command_guards(COMMAND, "local")
+    assert result["approved"] is False
+    assert result["message"] == approval_context.SHARED_CHAT_BLOCK
+    _nothing_visible(repr(result), sent)
+    assert approval_context.is_one_to_one_chat() is False
+
+
+@pytest.mark.parametrize("platform, chat_id, chat_type, one_to_one", [
+    ("slack", "D0MADEUP", "dm", True), ("slack", "D0MADEUP", "group", False), ("slack", "D0MADEUP", "", False),
+    ("whatsapp", "15550000001@s.whatsapp.net", "dm", True), ("telegram", "4471", "dm", True),
+    ("whatsapp", "123456@g.us", "group", False)])
+def test_what_counts_as_one_to_one(chat, platform, chat_id, chat_type, one_to_one):
+    chat(chat_type, "deny", platform=platform, chat_id=chat_id)
+    assert approval_context.is_one_to_one_chat() is one_to_one
+    assert approval_context._is_shared_chat_approval_context() is (not one_to_one)

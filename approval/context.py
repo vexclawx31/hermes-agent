@@ -335,7 +335,7 @@ def _dm_has_several_people() -> bool:
     if turn_chat_is_shared():
         return True
     return (_get_session_platform().strip().lower() == "slack"
-            and not _session_env("HERMES_SESSION_CHAT_ID").strip().upper().startswith("D"))
+            and not _session_env("HERMES_SESSION_CHAT_ID").strip().startswith("D"))
 
 
 def is_one_to_one_chat() -> bool:

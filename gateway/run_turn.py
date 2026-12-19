@@ -782,15 +782,15 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         from agent.plugin_author import event_plugin_author
         if getattr(event, "_mixed_senders", False):
             return {"unknown_author": True}
-        if getattr(event, "internal", False) is True and event_plugin_author(event) is None:
-            # An automatic wake: nobody is asking. A delivery that names its own author (another bot's message)
+        from gateway.session_context import event_has_no_human_sender, turn_sender_changed
+        if event_has_no_human_sender(event) and event_plugin_author(event) is None:
+            # The gateway made this turn itself: nobody is asking. A delivery that names its own author (another bot's message)
             # keeps that author, its bot flag and its hop count (agent/bot_chain.py).
             # Only what the delivery itself names: an admission's author can be the peer its session came from.
             named = (getattr(event, "metadata", None) or {}).get("turn_author")
             return {} if isinstance(named, dict) and named else {"unknown_author": True}
         if event is None and followup_source is not None:
-            from gateway.session_context import turn_sender_hook_kwargs
-            if turn_sender_hook_kwargs()["sender_id"] != str(getattr(followup_source, "user_id", None) or ""):
+            if turn_sender_changed(followup_source):
                 return {"unknown_author": True}
         author = event_plugin_author(event)
         if author is None:

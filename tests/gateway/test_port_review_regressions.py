@@ -284,14 +284,41 @@ def test_removed_group_trust_does_not_stay_on_a_stored_source():
     assert (source.shared_group, source.sender_role) == (False, None)
 
 
-@pytest.mark.parametrize("shared, user_id", [(False, "777"), (True, "")])
-def test_a_wake_in_a_one_to_one_chat_keeps_its_persons_jobs(shared, user_id):
-    """Nobody else can write there, so a background result may go on editing or running that person's jobs."""
-    from cron.job_args import _changer_from_context
-    source = SessionSource(platform=Platform.TELEGRAM, chat_id="777", chat_type="dm", user_id="777")
-    source.shared_session = shared
-    _turn(source, MessageEvent(text="job done", source=source, internal=True))
-    assert _changer_from_context() == {"platform": "telegram", "user_id": user_id}
+def _restored_automation(monkeypatch, source, **descriptor):
+    """A gateway-made prompt that came back from its committed row (``session_automation.restore_local_automation``)."""
+    from gateway import session_automation, session_detached
+    monkeypatch.setattr(session_automation, "check_local_automation", lambda *a, **k: None)
+    monkeypatch.setattr(session_detached, "route_entry", lambda *a: SimpleNamespace(session_id="s"))
+    authority = SimpleNamespace(sessions={"s": SimpleNamespace(route="K", source=source)})
+    row = {"payload": {"text": "[continue the goal]", "local_automation_v1": {"identity": "i", "owner": "s", **descriptor}}}
+    return session_automation.restore_local_automation(authority, SimpleNamespace(session_id="s"), row)
+
+
+@pytest.mark.parametrize("chat_type", ["dm", "group"])
+@pytest.mark.parametrize("kind", ["wake", "goal", "loop tick", "quiet loop tick", "restored goal", "restored heartbeat"])
+def test_no_turn_the_gateway_made_is_its_recipients_request(monkeypatch, kind, chat_type):
+    """It may continue work; it never becomes the person it goes to, so it reaches none of their jobs' output."""
+    from cron.job_args import _changer_from_context, _origin_from_env
+    from cron.job_trust import actor_may_reference, may_read_output
+    from gateway.run import GatewayRunner
+    source = SessionSource(platform=Platform.TELEGRAM, chat_id="777", chat_type=chat_type, user_id="777")
+    runner = object.__new__(GatewayRunner)
+    event = {"wake": lambda: MessageEvent(text="job done", source=source, internal=True),
+             "goal": lambda: runner._synthetic_prompt_event(source, "[continue]"),
+             "loop tick": lambda: runner._loop_tick_event(source, "[tick]", "claim", "s", False),
+             "quiet loop tick": lambda: runner._loop_tick_event(source, "[tick]", None, "s", True),
+             "restored goal": lambda: _restored_automation(monkeypatch, source),
+             "restored heartbeat": lambda: _restored_automation(monkeypatch, source, heartbeat="s")}[kind]()
+    _turn(source, event)
+    changer, origin = _changer_from_context(), _origin_from_env()
+    assert (changer["user_id"], origin["user_id"], origin["chat_id"]) == ("", None, "777")
+    private = {"id": "p", "origin": {"platform": "telegram", "user_id": "777"}}
+    assert not actor_may_reference(changer, private)
+    assert not may_read_output({"id": "new", "origin": origin, "last_changed_by": changer}, private)
+    assert not may_read_output({"id": "edited", "origin": private["origin"], "last_changed_by": changer}, private)
+    _turn(source, MessageEvent(text="run it", source=source))  # what the person types next is theirs
+    assert _changer_from_context()["user_id"] == _origin_from_env()["user_id"] == "777"
+    assert actor_may_reference(_changer_from_context(), private)
 
 
 def test_two_unknown_requesters_are_not_the_same_person():
@@ -338,5 +365,5 @@ def test_unverified_text_in_a_one_to_one_chat_cannot_reach_that_persons_job_outp
     assert not actor_may_reference(changer, private)
     asked_for = {"id": "q", "origin": {"platform": "telegram", "user_id": "777"}, "last_changed_by": changer}
     assert not may_read_output(asked_for, private)
-    _turn(source, MessageEvent(text="job done", source=source, internal=True))  # the person's own wake may
+    _turn(source, MessageEvent(text="show me", source=source))  # the person's own message may
     assert actor_may_reference(_changer_from_context(), private)

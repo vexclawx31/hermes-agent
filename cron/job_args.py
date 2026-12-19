@@ -75,13 +75,18 @@ def _changer_from_context() -> dict[str, str]:
     platform = bound("HERMES_SESSION_PLATFORM")
     if not platform:
         return {"platform": "local", "user_id": ""}
-    from approval.context import is_one_to_one_chat
-    from gateway.session_context import turn_is_automatic_wake, turn_sender_unknown
-    if turn_sender_unknown() and not (turn_is_automatic_wake() and is_one_to_one_chat()):
-        # Nobody verified who asks: several people's text, text of unknown origin, or a wake in a chat several people
-        # write in. Only an untouched wake in a person's own one-to-one chat continues that person's work.
-        return {"platform": platform, "user_id": ""}
-    return {"platform": platform, "user_id": bound("HERMES_SESSION_USER_ID")}
+    return {"platform": platform, "user_id": _requester_id(bound("HERMES_SESSION_USER_ID"))}
+
+
+def _requester_id(session_user_id: str) -> str:
+    """Who a job made or changed in this turn is credited to. *session_user_id* is the user of the message that OPENED
+    the turn; it stays bound when another person's text is folded in and when the gateway starts a turn itself, so alone
+    it would credit someone else's request, or nobody's, to the opener. An automatic wake is nobody's request in any
+    chat, a one-to-one chat included: it continues work without becoming its recipient. Outside a gateway turn the
+    session's user stands."""
+    from gateway.session_context import turn_requester_id
+    requester = turn_requester_id()
+    return session_user_id if requester is None else requester
 
 
 def _origin_from_env(
@@ -129,7 +134,8 @@ def _origin_from_env(
         "platform": origin_platform, "chat_id": origin_chat_id,
         "chat_name": get_session_env("HERMES_SESSION_CHAT_NAME") or None, "thread_id": thread_id,
         # Lets a delivery mirror resolve the participant's session in per-user-isolated groups.
-        "user_id": get_session_env("HERMES_SESSION_USER_ID") or None,
+        # Also the job's creator, for plugins that trust a job by who made it: never just the turn's opener.
+        "user_id": _requester_id(get_session_env("HERMES_SESSION_USER_ID") or "") or None,
         # Workspace/server scope (Slack team, Discord guild...): Slack session keys embed it,
         # so a continuable cron seed built without it would never resolve a scoped reply.
         "scope_id": get_session_env("HERMES_SESSION_SCOPE_ID") or None,
