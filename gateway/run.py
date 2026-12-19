@@ -4005,10 +4005,6 @@ class GatewayRunner(
             cron_session="", session_history_delivery=_history_delivery,
             # The verified sender comes from the real transport source, not a detached route's view.
             **turn_sender_vars(context, event))
-        # A gateway-made turn (wake, notice, heartbeat) is nobody's request: nothing it creates is
-        # credited to the chat's user (tools/cronjob_job_args.py).
-        from gateway.session_context import bind_turn_requester
-        bind_turn_requester(event if event is not None else getattr(context, "_ingress_event", None))
         # Fork: trusted-ingress and injected-turn binding key off the real transport source, not a
         # detached route's replacement (session_env_source).
         if context.source.platform == Platform.SLACK:

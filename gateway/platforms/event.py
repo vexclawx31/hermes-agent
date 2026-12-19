@@ -161,6 +161,10 @@ class MessageEvent:
     _notification_reply_muted: Optional[bool] = field(default=None, init=False, repr=False, compare=False)
     # Set when another sender's event was merged into this one (see gateway/sender_attribution.py).
     _mixed_senders: bool = field(default=False, init=False, repr=False, compare=False)
+    # Set by the gateway on a prompt it made itself and routes like the chat's own (a goal continuation, a
+    # heartbeat, a loop prompt). Such an event may stay non-``internal`` so authorization and the emergency stop
+    # still apply to it, but nobody typed it: it has no human sender (gateway/session_context.py).
+    _synthetic: bool = field(default=False, init=False, repr=False, compare=False)
     # Host-built author of a plugin-injected turn (agent/plugin_author.PluginAuthor). Set only by the
     # gateway's plugin injection dispatch after construction; never from ingress metadata.
     _plugin_author: Any = field(default=None, init=False, repr=False, compare=False)

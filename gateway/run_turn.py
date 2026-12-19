@@ -858,11 +858,11 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                 return {"unknown_author": True}
         author = event_plugin_author(event)
         if author is None:
-            # A turn the gateway made itself (a wake after a background job, a notice, a heartbeat) is
-            # routed like its chat, but nobody typed it: the chat's user is not its author, so a memory
-            # provider must not take that user for the one asking.
-            from gateway.session_context import event_has_no_requester
-            return {"unknown_author": True} if event_has_no_requester(event) else {}
+            # A turn the gateway made itself (a wake after a background job, a notice, a heartbeat, a
+            # goal continuation) is routed like its chat, but nobody typed it: the chat's user is not its
+            # author, so a memory provider must not take that user for the one asking.
+            from gateway.session_context import event_has_no_human_sender
+            return {"unknown_author": True} if event_has_no_human_sender(event) else {}
         return {"plugin_author": author}
 
     async def _run_agent(
