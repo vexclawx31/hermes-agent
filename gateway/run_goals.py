@@ -127,10 +127,12 @@ class GatewayGoalsMixin:
         """
         from gateway.session_identity import replace_source
         source = replace_source(source, message_id=None) if getattr(source, "message_id", None) else source
-        return MessageEvent(
+        event = MessageEvent(
             text=text, message_type=MessageType.TEXT, source=source, internal=internal,
             inherit_channel_pin=True,
         )
+        event._synthetic = True  # routed and authorized like the chat's own message, but nobody typed it
+        return event
 
     def _register_heartbeat_watch(self, quick_key: str, source: Any, session_id: str) -> None:
         """Track the canonical route and start the restart-recoverable poller."""

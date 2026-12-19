@@ -35,7 +35,8 @@ def sender_metadata(event: Any, source: Any = None) -> dict[str, Any]:
     if not user_id or not platform:
         return {}
     # Synthetic turns (background notices, heartbeats, wakes) were not typed by anyone.
-    if getattr(event, "internal", False) or getattr(event, "_heartbeat_session_id", None):
+    from gateway.session_context import event_has_no_human_sender
+    if event_has_no_human_sender(event):
         return {}
     reasons: list[str] = []
     if getattr(source, "is_bot", False):

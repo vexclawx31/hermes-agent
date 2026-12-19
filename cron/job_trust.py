@@ -29,8 +29,9 @@ def _identity(value: Any) -> Optional[Identity]:
 
 def _named(who: Identity) -> bool:
     """Whether *who* is a known person: an empty user id on a chat platform is nobody, and two of them are not the
-    same person. ``api_server`` jobs carry no user at all (the API key is the caller)."""
-    return bool(who[1]) or who[0] == "api_server"
+    same person. ``api_server`` (the API key is the caller) and ``cron`` (a scheduled run changing a job) carry no user
+    by design."""
+    return bool(who[1]) or who[0] in ("api_server", "cron")
 
 
 def creator(job: dict) -> Optional[Identity]:
@@ -54,7 +55,7 @@ def may_read_output(reader: dict, source: dict) -> bool:
     if not readers:
         return True  # made and changed only by the operator
     owners = people(source)
-    return len(owners) == 1 and readers == owners and _named(next(iter(owners)))
+    return len(owners) == 1 and readers == owners and all(_named(who) for who in owners)
 
 
 def actor_may_reference(actor: dict, source: dict) -> bool:

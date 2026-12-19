@@ -388,11 +388,20 @@ def fold_turn_sender(session_key: str, sender: dict[str, str]) -> None:
             _downgrade(holder)
 
 
+def event_has_no_human_sender(event: Any) -> bool:
+    """True for a turn the gateway made itself: ``internal`` (a wake after a background job, a notice, a resume), a
+    heartbeat, or a prompt it routes like the chat's own (``_synthetic``: a goal continuation, a loop prompt). It goes to
+    the chat it belongs to and is authorized by that chat's source, but no person typed it."""
+    return event is not None and (
+        getattr(event, "internal", False) is True or getattr(event, "_synthetic", False) is True
+        or bool(getattr(event, "_heartbeat_session_id", None)))
+
+
 def turn_sender_vars(context: Any, event: Any = None, source: Any = None) -> dict[str, str]:
     """``set_session_vars`` kwargs for a gateway turn's trusted sender: the adapter-verified
     ``source.sender_role`` (trusted groups), never message text. Merged senders count as "member"
-    with no id; a plugin-authored event has no human sender, so no role and no id. An automatic wake
-    (``event.internal``: a background result, heartbeat, goal or resume) was typed by nobody: the person it
+    with no id; a plugin-authored event has no human sender, so no role and no id. A turn the gateway made itself
+    (:func:`event_has_no_human_sender`: a background result, heartbeat, goal or resume) was typed by nobody: the person it
     belongs to stays its route and provenance, never fresh authority, so it counts as "member" too. *source*
     defaults to ``context.source``; *event* to the context's ingress event."""
     from agent.plugin_author import event_plugin_author
@@ -402,7 +411,7 @@ def turn_sender_vars(context: Any, event: Any = None, source: Any = None) -> dic
     sender_id = str(source.user_id) if getattr(source, "user_id", None) else ""
     if event is not None and event_plugin_author(event) is not None:
         role = sender_id = ""
-    elif event is not None and (getattr(event, "_mixed_senders", False) or getattr(event, "internal", False) is True):
+    elif event is not None and (getattr(event, "_mixed_senders", False) or event_has_no_human_sender(event)):
         role, sender_id = ("member" if role else ""), ""
     return {"sender_role": role, "sender_id": sender_id}
 
@@ -416,6 +425,14 @@ def turn_sender_unknown() -> bool:
     """Whether a turn is bound here that no verified person is asking in: mixed senders, or an automatic wake."""
     holder = _TURN_SENDER.get()
     return isinstance(holder, _TurnSender) and not holder.sender_id
+
+
+def turn_requester_id() -> str | None:
+    """The id of the one person whose request the bound turn is, for crediting what it creates: the turn's CURRENT
+    trusted sender, never its opener. ``""`` when it has no single known requester; ``None`` when no gateway turn is
+    bound here at all (CLI, a process-env session), where callers keep their own rule."""
+    holder = _TURN_SENDER.get()
+    return holder.sender_id if isinstance(holder, _TurnSender) else None
 
 
 def turn_is_automatic_wake() -> bool:
@@ -434,8 +451,8 @@ def turn_sender_changed(source: Any) -> bool:
     """Whether the turn bound in THIS context no longer runs as *source*'s person: another sender's text, or text
     of unknown origin, lowered it. With no turn bound here nothing vouches for the person, so True."""
     holder = _TURN_SENDER.get()
-    if not isinstance(holder, _TurnSender):
-        return True
+    if not isinstance(holder, _TurnSender) or not holder.sender_id:
+        return True  # an empty id equals another empty id, and vouches for nobody
     return (holder.role, holder.sender_id) != (
         str(getattr(source, "sender_role", None) or ""), str(getattr(source, "user_id", None) or ""))
 
