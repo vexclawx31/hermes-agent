@@ -56,6 +56,7 @@ async def test_slack_thread_watermark_write_keeps_the_loop_ticking(adapter, tmp_
             last = now
     event = {'channel': CHANNEL_ID, 'channel_type': 'channel', 'user': 'U_HUMAN', 'text': 'follow-up',
              'ts': '1700000000.000020', 'thread_ts': THREAD}
+    import gateway.run  # fork: the ingress record reads it; a live gateway has it loaded, so its import is no stall
     started = time.monotonic()
     slow.set()
     ticker = asyncio.create_task(tick())
@@ -63,6 +64,7 @@ async def test_slack_thread_watermark_write_keeps_the_loop_ticking(adapter, tmp_
     try:
         with patch.object(adapter, '_resolve_user_name', new=AsyncMock(return_value='human')), \
                 patch.object(adapter, '_fetch_thread_context', new=AsyncMock(return_value=None)), \
+                patch.object(adapter, '_thread_root_owner_and_mentions', new=AsyncMock(return_value=('self_bot', False))), \
                 patch.object(adapter, '_fetch_thread_parent_text', new=AsyncMock(return_value='')):
             await asyncio.wait_for(adapter._handle_slack_message(event), 30)
             await asyncio.sleep(0.1)  # health: allow HX013 -- one more tick after the handler returns

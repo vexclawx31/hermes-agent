@@ -10,6 +10,7 @@ alone; whole session or head/tail), BROWSE (no args).
 No LLM calls — every shape returns actual DB messages.
 """
 
+import contextvars
 import heapq
 import json
 import logging
@@ -24,7 +25,7 @@ from typing import Any, Dict, List, Optional, Union
 from agent.message_metadata import DATA_USE
 from agent.redact import redact_derived_text
 from hermes_time import safe_strftime
-from persistence import MessageId, RowVisibility
+from persistence import MessageId, RowVisibility, SessionId
 from persistence.conversation.messages import MessageRecord, MessageStorageState, TranscriptRead, TranscriptRow, TranscriptView
 from persistence.conversation.search import SearchHit, SearchSort
 from persistence.conversation.sessions import BOUNDARY_END_REASONS, PREVIEW_MAX_CHARS, RecentBrowseQuery, SessionRecord
@@ -363,6 +364,31 @@ def _slim_tool_calls(tool_calls: Any, cap: int) -> Any:
     return out
 
 
+# Set per session_search call under ``privacy.recall_scope: attribute`` (agent/recall_scope.py) to the
+# call's author-id redactor: every shaped user row then names its author from the persisted trusted sender.
+_ATTRIBUTE_AUTHORS: contextvars.ContextVar[Any] = contextvars.ContextVar("session_search_attribute", default=None)
+
+
+def _author_tag(m: TranscriptRow | MessageRecord, redact: Any = None) -> dict[str, Any]:
+    """Who wrote a stored user row: its trusted persisted sender, else ``{"verified": False}``.
+    Display names and text prefixes in the content never count."""
+    meta = m.display_metadata
+    if isinstance(meta, dict) and "plugin_author" in meta:
+        # Display-only agent record (agent/plugin_author.py): never verified; alongside a sender, unknown.
+        from agent.plugin_author import display_plugin_author
+        author = display_plugin_author(meta)
+        if author is None:
+            return {"verified": False}
+        return {"agent": author.label, "name": author.name, "origin": "plugin", "verified": False}
+    sender = meta.get("sender") if isinstance(meta, dict) else None
+    if not isinstance(sender, dict) or sender.get("trusted") is not True or not sender.get("user_id"):
+        return {"verified": False}
+    user_id = redact(sender.get("platform"), sender.get("user_id")) if redact else sender.get("user_id")
+    tag = {"platform": sender.get("platform"), "user_id": user_id, "name": sender.get("name"),
+           "chat_type": sender.get("chat_type"), "verified": True}
+    return {k: v for k, v in tag.items() if v is not None}
+
+
 def _shape_message(m: TranscriptRow | MessageRecord, anchor_id: Optional[int] = None,
                    max_content_len: Optional[int] = None, derived: bool = False,
                    anchor_args_max: Optional[int] = _ANCHOR_TOOL_ARGS_MAX) -> dict[str, Any]:
@@ -384,6 +410,8 @@ def _shape_message(m: TranscriptRow | MessageRecord, anchor_id: Optional[int] = 
     entry.update({k: getattr(m, k) for k in ("tool_name", "tool_calls", "tool_call_id") if getattr(m, k)})
     if derived and entry.get("tool_calls"):
         entry["tool_calls"] = _redact_tool_calls(entry["tool_calls"])
+    if m.role == "user" and (redact := _ATTRIBUTE_AUTHORS.get()) is not None:
+        entry["author"] = _author_tag(m, redact)
     is_anchor = anchor_id is not None and m.id == anchor_id
     if entry.get("tool_calls"):
         cap = anchor_args_max if is_anchor else _TOOL_ARGS_PREVIEW
@@ -963,13 +991,288 @@ def _scroll(persistence, session_id: str, around_message_id: int, window: int = 
               "means you've hit that end of the session."), **extra)
 
 
+# ---------------------------------------------------------------------------
+# Sender-scoped mode: MESSAGE-level attribution from the persisted
+# ``display_metadata.sender`` object (gateway/sender_attribution.py). Session
+# participation never qualifies a message; unknown attribution fails closed.
+# ---------------------------------------------------------------------------
+_SENDER_NOTE = (
+    "Sender-scoped: only user messages whose persisted platform sender matches the filter are "
+    "returned. Assistant replies, other participants' messages, session titles, previews and "
+    "messages with missing, untrusted or ambiguous sender attribution are omitted.")
+_SENDER_BROWSE_SCAN = 60
+
+
+class _SenderFilter:
+    """Model-chosen sender filters, intersected with the turn's enforced recall scope when there is one.
+    ``platform``/``user_id`` are None only under a scope (agent/recall_scope.py), which then decides alone."""
+    __slots__ = ("chat_id", "min_timestamp", "platform", "require_unthreaded", "scope", "user_id")
+
+    def __init__(self, platform: Optional[str], user_id: Optional[str], chat_id: Optional[str],
+                 require_unthreaded: bool, scope: Any = None):
+        self.platform, self.user_id, self.chat_id = platform, user_id, chat_id
+        self.require_unthreaded = require_unthreaded
+        self.scope = scope
+        # Under a scope: rows written before enforcement began are legacy and never returned.
+        self.min_timestamp: Optional[float] = None
+
+    def describe(self) -> dict[str, Any]:
+        out = {"sender_platform": self.platform, "sender_user_id": self.user_id,
+               "sender_chat_id": self.chat_id, "require_unthreaded": self.require_unthreaded}
+        if self.scope is not None:
+            out["recall_scope"] = self.scope.describe()
+        return out
+
+    def matches(self, display_metadata: Any) -> bool:
+        """True only for a trusted, structurally complete sender object matching every filter."""
+        if isinstance(display_metadata, str):
+            try:
+                display_metadata = json.loads(display_metadata)
+            except (TypeError, ValueError):
+                return False
+        sender = display_metadata.get("sender") if isinstance(display_metadata, dict) else None
+        if not isinstance(sender, dict) or sender.get("trusted") is not True:
+            return False
+        if self.scope is not None:
+            from agent.recall_scope import sender_label
+            if not self.scope.allows({sender_label(display_metadata)}):
+                return False
+        elif not self.platform or not self.user_id:
+            return False
+        if self.platform and str(sender.get("platform") or "").strip().lower() != self.platform:
+            return False
+        if self.user_id and str(sender.get("user_id") or "") != self.user_id:
+            return False
+        if self.chat_id is not None and str(sender.get("chat_id") or "") != self.chat_id:
+            return False
+        if self.require_unthreaded and sender.get("thread_reply") is not False:
+            return False
+        return True
+
+
+def _parse_sender_filter(sender_platform, sender_user_id, sender_chat_id, require_unthreaded,
+                         recall_scope=None, enforce_scope=False):
+    """``(filter_or_None, error_json_or_None)``. Any sender arg turns the mode on; an incomplete
+    filter is refused rather than silently widened to an unscoped search. Under an enforced recall
+    scope the mode is always on, the scope always applies and model args can only narrow it; with
+    enforcement on and no scope the search is refused (unknown requester fails closed)."""
+    if enforce_scope:
+        if recall_scope is None:
+            return None, tool_error("session_search is unavailable: this turn has no verified recall scope "
+                                    "(sender attribution is enforced on this profile)", success=False)
+        flt, err = _parse_sender_filter(sender_platform, sender_user_id, sender_chat_id, require_unthreaded)
+        if err:
+            return None, err
+        if flt is None:
+            flt = _SenderFilter(None, None, None, False)
+        flt.scope = recall_scope
+        from agent.recall_scope import enforcement_epoch
+        flt.min_timestamp = enforcement_epoch(True)
+        return flt, None
+    def _s(v):
+        return v.strip() if isinstance(v, str) else ("" if v is None else str(v).strip())
+    platform, user_id, chat_id = _s(sender_platform).lower(), _s(sender_user_id), _s(sender_chat_id)
+    flag = require_unthreaded
+    if isinstance(flag, str):
+        flag = flag.strip().lower() in ("true", "1", "yes")
+    if not (platform or user_id or chat_id or flag):
+        return None, None
+    if not platform or not user_id:
+        return None, tool_error("sender-scoped search requires both sender_platform and sender_user_id "
+                                "(refusing to widen to an unscoped search)", success=False)
+    return _SenderFilter(platform, user_id, chat_id or None, bool(flag)), None
+
+
+def _visible_rows(persistence, session_id: str) -> tuple[TranscriptRow, ...]:
+    """Live and compaction-archived rows of *session_id* in id order; rewind/undo rows stay hidden."""
+    rows = persistence.messages.read_transcript(SessionId(session_id), TranscriptRead(view=TranscriptView.ALL))
+    return tuple(sorted((r for r in rows if r.visibility is not RowVisibility.REWOUND), key=lambda r: r.id))
+
+
+def _sender_rows(persistence, session_id: str, flt: "_SenderFilter") -> list[TranscriptRow]:
+    """Visible user rows in *session_id* whose persisted sender matches *flt*, in id order."""
+    floor = flt.min_timestamp
+    return [r for r in _visible_rows(persistence, session_id)
+            if r.role == "user" and flt.matches(r.display_metadata)
+            and (floor is None or (isinstance(r.timestamp, (int, float)) and r.timestamp >= floor))]
+
+
+def _count_session_messages(persistence, session_id: str) -> int:
+    return int(_quiet(lambda: len(_visible_rows(persistence, session_id)), 0,
+                      "count messages failed for %s", session_id) or 0)
+
+
+def _shape_sender_message(row: TranscriptRow, anchor_id: Optional[int] = None,
+                          max_content_len: Optional[int] = 4000) -> dict[str, Any]:
+    entry = _shape_message(row, anchor_id=anchor_id, max_content_len=max_content_len)
+    sender = dict((row.display_metadata or {}).get("sender") or {})
+    sender.pop("untrusted_reasons", None)
+    sender.pop("name", None)  # display name: shown only in attribution's author tag
+    entry["sender"] = sender
+    entry["attribution"] = "verified_sender"
+    return entry
+
+
+def _sender_meta_block(meta: SessionRecord) -> dict[str, Any]:
+    """Session metadata without the title: titles are generated from any participant's text."""
+    return {"when": _format_timestamp(meta.started_at), "source": meta.source}
+
+
+def _window_around(rows: list[TranscriptRow], anchor_id: int, window: int) -> tuple[list, int, int]:
+    ids = [r.id for r in rows]
+    idx = ids.index(anchor_id)
+    lo, hi = max(0, idx - window), min(len(rows), idx + window + 1)
+    return rows[lo:hi], lo, len(rows) - hi
+
+
+def _sender_discover(persistence, query: str, flt: "_SenderFilter", limit: int, sort: Optional[str], detail: str,
+                     current_session_id: Optional[str], link_profile: Optional[str],
+                     after_ts: Optional[int], before_ts: Optional[int],
+                     exclude_session_ids: Optional[list[str]]) -> str:
+    """Discovery restricted to verified-sender user rows (no title match, no bookends, no assistant rows)."""
+    current_lineage_root = _resolve_lineage(persistence, current_session_id) if current_session_id else None
+    excluded_roots = _excluded_lineage_roots(persistence, exclude_session_ids or [])
+    hits, err = _loud(lambda: _search_rows(persistence, query, ["user"], _DISCOVER_SCAN_LIMIT, sort, after_ts, before_ts,
+                                           exclude_sources=list(_HIDDEN_SESSION_SOURCES)),
+                      "FTS5 search failed: %s", "Search failed")
+    if err:
+        return err
+    hits = sorted(hits, key=lambda h: (h.source or "") in _DEMOTED_SESSION_SOURCES)
+    verified_cache: dict[str, dict[int, TranscriptRow]] = {}
+    seen: dict[str, SearchHit] = {}
+    unverified_hits = 0
+    for hit in hits:
+        if len(seen) >= limit:
+            break
+        raw_sid = hit.session_id
+        resolved_sid = _resolve_lineage(persistence, raw_sid)
+        if raw_sid in excluded_roots or resolved_sid in excluded_roots:
+            continue
+        is_compacted_hit = _is_compacted_message(persistence, hit.message_id)
+        if current_lineage_root and resolved_sid == current_lineage_root and not (
+                _session_left_live_context(persistence, raw_sid) or is_compacted_hit):
+            continue
+        if current_session_id and raw_sid == current_session_id and not is_compacted_hit:
+            continue
+        if raw_sid not in verified_cache:
+            verified_cache[raw_sid] = {row.id: row for row in _quiet(
+                lambda: _sender_rows(persistence, raw_sid, flt), [], "sender rows failed for %s", raw_sid)}
+        if hit.message_id not in verified_cache[raw_sid]:
+            unverified_hits += 1
+            continue
+        seen.setdefault(resolved_sid, hit)
+    results = []
+    for lineage_root, hit in seen.items():
+        sid, mid = hit.session_id, hit.message_id
+        rows = list(verified_cache[sid].values())
+        full = detail == "full" or not results
+        window_rows, before, after = _window_around(rows, mid, 5 if full else 0)
+        meta = _get_session_meta(persistence, lineage_root) or _get_session_meta(persistence, sid)
+        entry = {"session_id": sid, "when": _format_timestamp((meta.started_at if meta else None) or hit.session_started),
+                 "source": (meta.source if meta else None) or hit.source or "unknown", "matched_role": "user",
+                 "match_message_id": mid,
+                 "messages": [_shape_sender_message(m, anchor_id=mid) for m in window_rows],
+                 "sender_messages_before": before, "sender_messages_after": after,
+                 "detail": "full" if full else "compact", "link": _session_link(sid, link_profile)}
+        if lineage_root != sid:
+            entry["parent_session_id"] = lineage_root
+        results.append(entry)
+    return _discover_payload(persistence, query, detail, results, sessions_searched=len(seen),
+                             sender_filter=flt.describe(), attribution_note=_SENDER_NOTE,
+                             # Under a scope, whether others wrote a match is itself out of scope.
+                             **({} if flt.scope is not None else {"omitted_unverified_hits": unverified_hits}))
+
+
+def _sender_read(persistence, session_id: str, flt: "_SenderFilter", head: int = 20, tail: int = 10,
+                 link_profile: Optional[str] = None) -> str:
+    meta = _get_session_meta(persistence, session_id)
+    if not meta:
+        return tool_error(f"session_id not found: {session_id}", success=False)
+    rows, err = _loud(lambda: _sender_rows(persistence, session_id, flt), "sender read failed for %s: %s",
+                      "failed to load session", session_id)
+    if err:
+        return err
+    shaped = [_shape_sender_message(m, max_content_len=_READ_MAX_CONTENT) for m in rows]
+    total, truncated = len(shaped), len(shaped) > head + tail
+    return _ok(mode="read", session_id=session_id, link=_session_link(session_id, link_profile),
+               session_meta=_sender_meta_block(meta), message_count=total, truncated=truncated,
+               # Under a recall scope, how many messages others wrote is itself out of scope.
+               **({} if flt.scope is not None else
+                  {"omitted_messages": max(_count_session_messages(persistence, session_id) - total, 0)}),
+               messages=shaped[:head] + shaped[-tail:] if truncated else shaped,
+               sender_filter=flt.describe(), attribution_note=_SENDER_NOTE)
+
+
+def _sender_scroll(persistence, session_id: str, around_message_id, flt: "_SenderFilter", window: int = 5,
+                   current_session_id: Optional[str] = None) -> str:
+    try:
+        around_message_id = int(around_message_id)
+    except (TypeError, ValueError):
+        return tool_error("scroll requires integer around_message_id", success=False)
+    window = _clamp_int(window, 5, 1, 20)
+    anchor_state = _get_message_storage_state(persistence, around_message_id)
+    owning = anchor_state.session_id if anchor_state else None
+    if current_session_id and _anchor_in_live_context(persistence, anchor_state, owning or session_id, current_session_id):
+        return tool_error("scroll rejected: anchor lives in the current session lineage (already in your active context)", success=False)
+    if owning and owning != session_id and _same_lineage(persistence, session_id, owning):
+        session_id = owning
+    meta = _get_session_meta(persistence, session_id)
+    if not meta:
+        return tool_error(f"session_id not found: {session_id}", success=False)
+    rows, err = _loud(lambda: _sender_rows(persistence, session_id, flt), "sender scroll failed: %s", "failed to load messages")
+    if err:
+        return err
+    if around_message_id not in {r.id for r in rows}:
+        return tool_error(f"around_message_id {around_message_id} is not a verified message from this sender "
+                          f"in session_id {session_id}", success=False)
+    window_rows, before, after = _window_around(rows, around_message_id, window)
+    return _ok(mode="scroll", session_id=session_id, around_message_id=around_message_id,
+               session_meta=_sender_meta_block(meta), window=window,
+               messages=[_shape_sender_message(m, anchor_id=around_message_id) for m in window_rows],
+               sender_messages_before=before, sender_messages_after=after,
+               sender_filter=flt.describe(), attribution_note=_SENDER_NOTE)
+
+
+def _sender_browse(persistence, flt: "_SenderFilter", limit: int, current_session_id: Optional[str],
+                   link_profile: Optional[str]) -> str:
+    def _browse():
+        sessions = persistence.sessions.list_recent_sessions(RecentBrowseQuery(
+            limit=_SENDER_BROWSE_SCAN, exclude_sources=_HIDDEN_SESSION_SOURCES, timeout_seconds=3.0))
+        results = []
+        for s in sessions:
+            sid = s.session_id
+            if not sid or sid == current_session_id:
+                continue
+            rows = _quiet(lambda: _sender_rows(persistence, sid, flt), [], "sender rows failed for %s", sid)
+            if not rows:
+                continue
+            results.append({"session_id": sid, "link": _session_link(sid, link_profile),
+                            "source": s.source, "started_at": s.started_at,
+                            "sender_message_count": len(rows),
+                            "last_sender_message_id": rows[-1].id,
+                            "last_sender_message_at": rows[-1].timestamp})
+            if len(results) >= limit:
+                break
+        return _ok(mode="browse", results=results, count=len(results), sender_filter=flt.describe(),
+                   attribution_note=_SENDER_NOTE, message=(
+                       f"Showing {len(results)} recent sessions containing verified messages from this "
+                       "sender. Read one with session_id (same sender filters)."))
+
+    out, err = _loud(_browse, "Error listing sender sessions: %s", "Failed to list recent sessions")
+    return err or out
+
+
 def _dispatch(query, role_filter, limit, persistence, current_session_id, session_id,
               around_message_id, window, sort, profile, detail,
-              after=None, before=None, exclude_session_ids=None) -> str:
+              after=None, before=None, exclude_session_ids=None, sender=None) -> str:
     """Mode dispatch (see module docstring); scroll wins when an anchor is set, and a
     query with a session_id searches inside that session instead of reading it whole."""
     sid = session_id.strip() if isinstance(session_id, str) else ""
     has_query = isinstance(query, str) and bool(query.strip())
+    if sid and sender is not None:  # a query with a session_id reads: only the sender's rows either way
+        if around_message_id is not None:
+            return _sender_scroll(persistence, sid, around_message_id, sender, window, current_session_id)
+        return _sender_read(persistence, sid, sender, link_profile=profile)
     if sid and around_message_id is not None:
         return _scroll(persistence, sid, around_message_id, window, current_session_id)
     if sid and not has_query:
@@ -977,6 +1280,8 @@ def _dispatch(query, role_filter, limit, persistence, current_session_id, sessio
     # Browse lists enough recent sessions to pick from; discovery returns a few ranked hits.
     limit = _clamp_int(limit, 3 if has_query else 10, 1, 10)
     if not has_query:
+        if sender is not None:
+            return _sender_browse(persistence, sender, limit, current_session_id, link_profile=profile)
         return _list_recent_sessions(persistence, limit, current_session_id, link_profile=profile)
     sort_norm = sort.strip().lower() if isinstance(sort, str) else None
     try:
@@ -986,6 +1291,9 @@ def _dispatch(query, role_filter, limit, persistence, current_session_id, sessio
     sort_norm = sort_norm if sort_norm in ("newest", "oldest") else None
     roles = ([r.strip() for r in role_filter.split(",") if r.strip()] or None) if isinstance(role_filter, str) else None
     detail = "full" if isinstance(detail, str) and detail.strip().lower() == "full" else "adaptive"
+    if sender is not None:
+        return _sender_discover(persistence, query.strip(), sender, limit, sort_norm, detail, current_session_id, profile,
+                                after_ts, before_ts, _normalize_exclude_session_ids(exclude_session_ids))
     if sid:
         return _search_session(persistence, sid, query.strip(), roles, limit, sort_norm, detail, current_session_id,
                                profile, after_ts=after_ts, before_ts=before_ts)
@@ -999,12 +1307,24 @@ def session_search(query: str = "", role_filter: str | None = None, limit: int |
                    current_session_id: str | None = None, session_id: str | None = None, around_message_id: int | None = None,
                    window: int = 5, sort: str | None = None, profile: str | None = None, detail: str = "adaptive",
                    after: str | None = None, before: str | None = None, exclude_session_ids: Optional[list[str]] = None,
-                   persistence=None) -> str:
+                   persistence=None, sender_platform: str | None = None, sender_user_id: str | None = None,
+                   sender_chat_id: str | None = None, require_unthreaded: bool | None = None,
+                   recall_scope: Any = None, enforce_scope: bool | None = None) -> str:
     """Run session search through the ``persistence`` handle, or a reader over ``db``'s file without one, closing
     stores opened here. Positional order is frozen for old callers; new parameters are appended after ``detail``."""
     from hermes_constants import get_hermes_home
     from storage_user_copy import format_session_db_unavailable
     from persistence_assembly import open_persistence_reader
+    if enforce_scope is None:
+        from agent.recall_scope import enforcement_enabled
+        enforce_scope = enforcement_enabled()
+    if enforce_scope and isinstance(profile, str) and profile.strip():
+        return tool_error("session_search can't read another profile while sender attribution is enforced "
+                          "on this one", success=False)
+    sender, sender_err = _parse_sender_filter(sender_platform, sender_user_id, sender_chat_id, require_unthreaded,
+                                              recall_scope=recall_scope, enforce_scope=enforce_scope)
+    if sender_err:
+        return sender_err
     # A raw `@session:<profile>/<id>` link as session_id: ids never contain "/", so
     # split on it and adopt the embedded profile only when none was passed.
     if isinstance(session_id, str) and "/" in session_id:
@@ -1013,6 +1333,14 @@ def session_search(query: str = "", role_filter: str | None = None, limit: int |
             session_id = emb_id
             if emb_profile and (profile is None or not str(profile).strip()):
                 profile = emb_profile
+    # Re-check after the link split: an `@session:<profile>/<id>` link names a profile too.
+    if sender is not None and sender.scope is not None and isinstance(profile, str) and profile.strip():
+        return tool_error("session_search can't read another profile while sender attribution is enforced "
+                          "on this one", success=False)
+    # Enforced searches already return each row's verified sender (_shape_sender_message).
+    from agent.recall_scope import attribution_enabled, author_id_redactor
+    attribute = not enforce_scope and _quiet(attribution_enabled, False, "attribution mode check failed")
+    attribute_token = _ATTRIBUTE_AUTHORS.set(author_id_redactor() if attribute else None)
     handles = ExitStack()
     try:
         # Cross-profile: swap in the named profile's store (read-only) for every shape;
@@ -1040,8 +1368,9 @@ def session_search(query: str = "", role_filter: str | None = None, limit: int |
                 return tool_error(format_session_db_unavailable(), success=False)
         return _dispatch(query, role_filter, limit, persistence, current_session_id, session_id,
                          around_message_id, window, sort, profile, detail,
-                         after=after, before=before, exclude_session_ids=exclude_session_ids)
+                         after=after, before=before, exclude_session_ids=exclude_session_ids, sender=sender)
     finally:
+        _ATTRIBUTE_AUTHORS.reset(attribute_token)
         _quiet(handles.close, None, "Failed to close the session_search store")
 
 
@@ -1188,6 +1517,28 @@ SESSION_SEARCH_SCHEMA = {
                     "Omit to use the current profile."
                 ),
             },
+            "sender_platform": {
+                "type": "string",
+                "description": (
+                    "Optional sender scope (all shapes). Platform of the person whose OWN "
+                    "messages you want, e.g. 'slack'. Requires sender_user_id. When set, only "
+                    "user messages with a verified persisted sender matching every sender_* "
+                    "filter are returned; assistant replies, other participants, titles and "
+                    "previews are omitted, and unattributed messages are excluded."
+                ),
+            },
+            "sender_user_id": {
+                "type": "string",
+                "description": "Optional sender scope. Platform user id (e.g. Slack U…). Requires sender_platform.",
+            },
+            "sender_chat_id": {
+                "type": "string",
+                "description": "Optional sender scope. Only messages the sender posted in this chat/channel id.",
+            },
+            "require_unthreaded": {
+                "type": "boolean",
+                "description": "Optional sender scope. Only top-level messages (exclude thread replies).",
+            },
         },
         "required": [],
     },
@@ -1204,6 +1555,7 @@ registry.register(
         query=args.get("query") or "", limit=args.get("limit"), window=args.get("window", 5),
         detail=args.get("detail", "adaptive"), db=kw.get("db"), current_session_id=kw.get("current_session_id"),
         **{k: args.get(k) for k in ("role_filter", "session_id", "around_message_id", "sort", "profile",
-                                    "after", "before", "exclude_session_ids")}),
+                                    "after", "before", "exclude_session_ids", "sender_platform",
+                                    "sender_user_id", "sender_chat_id", "require_unthreaded")}),
     check_fn=check_session_search_requirements,
     emoji="🔍")

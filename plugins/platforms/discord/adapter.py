@@ -314,6 +314,7 @@ from gateway.platforms.base import (
     _prefix_within_utf16_limit, utf16_len, validate_inbound_media_size,
 )
 from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
+from gateway.speaker_tag import escape_speaker_tag_lines, safe_speaker_name
 from utils.url_safety import is_safe_url
 from gateway.platforms._shared import (
     decode_json_list_literal as _decode_json_list_literal, env_is_connected as _env_is_connected,
@@ -4554,9 +4555,9 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                     content = "(attachment)"
                 if not content:
                     return None
-                # Display names are sender-set: one line without the tag's own delimiters, so "Ann] Smith"
-                # cannot end the [name] tag early; a name made only of delimiters falls back to the id.
-                name = (
+                # Display names are sender-set: name and body can't pose as a speaker tag
+                # (gateway/speaker_tag.py); a name made only of delimiters falls back to the id.
+                name = safe_speaker_name(
                     tag_safe_display_name(getattr(msg.author, "display_name", None) or "")
                     or tag_safe_display_name(getattr(msg.author, "name", None) or "")
                     or str(getattr(msg.author, "id", "") or "")
@@ -4575,7 +4576,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                     if is_authorized is False:
                         trust_tag = "[unverified] "
                         has_unverified = True
-                return f"{trust_tag}[{name}] {content}"
+                return f"{trust_tag}[{name}] {escape_speaker_tag_lines(content)}"
             # ── Primary window: recent channel activity since the last bot turn ──
             collected: list[tuple[str, str]] = []  # (message_id, line)
             seen_ids: set = set()

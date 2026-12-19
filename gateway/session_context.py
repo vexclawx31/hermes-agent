@@ -6,6 +6,7 @@ other's routing ids.  ``get_session_env`` is a drop-in for ``os.getenv``.
 """
 
 import os
+import weakref
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any, Iterator
@@ -69,6 +70,34 @@ _SESSION_ASYNC_DELIVERY = ContextVar("HERMES_SESSION_ASYNC_DELIVERY", default=_U
 # Request-local proof that the client resumes SessionDB history. No env fallback
 # or child-process export: a bound id alone cannot authorize detached delivery.
 _SESSION_HISTORY_DELIVERY = ContextVar("HERMES_SESSION_HISTORY_DELIVERY", default=_UNSET)
+
+# The current turn's trusted sender for tool hooks. The role is the adapter-verified
+# ``SessionSource.sender_role`` ("owner"/"member" in a trusted group, else ""), never message text;
+# ``pre_tool_call``/``post_tool_call`` carry it so a plugin can restrict one turn of a shared group
+# session. The ContextVar holds a mutable holder shared with the turn's worker threads (copied
+# contexts keep the same object), so a sender folded into the running turn (steer, redirect) can
+# downgrade it mid-run. Not in _VAR_MAP: no env fallback, no export to child processes.
+class _TurnSender:
+    __slots__ = ("__weakref__", "role", "sender_id")
+
+    def __init__(self, role: str, sender_id: str):
+        self.role, self.sender_id = role, sender_id
+
+
+_TURN_SENDER: ContextVar[Any] = ContextVar("HERMES_TURN_SENDER", default=_UNSET)
+# The bound turn's chat is one session every participant shares, even where its chat type is "dm" (a group DM).
+_TURN_CHAT_SHARED: ContextVar[bool] = ContextVar("HERMES_TURN_CHAT_SHARED", default=False)
+_SENDER_ROLES = frozenset({"owner", "member"})
+
+# Fork (launch adapter): the trusted label of the turn's ORIGIN for opted-in MCP servers
+# (``tools.mcp_tool_handlers._session_meta``). The gateway binds it from its own routing, never from
+# message text: a local session's frozen ``origin`` label, ``platform:<name>`` for a turn an adapter
+# delivered (Slack, WhatsApp, ...), ``cron`` for a scheduler run. "" when the context is genuinely
+# missing (a local session without an origin, a failed policy lookup), so a door that requires a
+# source refuses. Not in _VAR_MAP: no env fallback, no export to child processes.
+_TURN_ORIGIN: ContextVar[Any] = ContextVar("HERMES_TURN_ORIGIN", default=_UNSET)
+# session_key -> the live turn-sender holders bound for it (busy-path folds downgrade them all).
+_TURN_SENDERS_BY_SESSION: dict[str, "weakref.WeakSet[_TurnSender]"] = {}
 
 # Cron auto-delivery vars, set per-job in run_job() so concurrent jobs don't clobber.
 _CRON_AUTO_DELIVER_PLATFORM = ContextVar("HERMES_CRON_AUTO_DELIVER_PLATFORM", default=_UNSET)
@@ -181,7 +210,8 @@ def set_session_vars(
     message_id: str = "", profile: str = "", cwd: str = "", async_delivery: bool = True,
     ui_session_id: str = "", cron_session: Any = _UNSET, parent_chat_id: str = "",
     session_history_delivery: str | None = None, actor_id: str | None = None, actor_name: str | None = None,
-    turn_event: Any = None,
+    turn_event: Any = None, sender_role: str = "", sender_id: str | None = None, turn_origin: str = "",
+    shared_session: bool = False,
 ) -> list:
     """Set all session context variables and return reset tokens.  Call
     ``clear_session_vars(tokens)`` in a ``finally``; not nestable, clearing resets every var
@@ -191,7 +221,16 @@ def set_session_vars(
     ``"1"`` (audited producers — explicit session-id header, native API sessions, /v1/runs) or
     ``""`` / omitted (default-deny, #98619).  ``None`` leaves the var at ``_UNSET`` ("never
     declared"), which ``session_history_delivery_supported()`` treats as NOT capable — an omitted declaration
-    cannot grant wake authority."""
+    cannot grant wake authority.
+
+    ``sender_role`` / ``sender_id`` bind the turn's trusted sender for tool hooks
+    (:func:`turn_sender_hook_kwargs`); ``sender_id`` defaults to ``user_id``.
+
+    ``turn_origin`` binds the turn's trusted origin label (:func:`turn_origin`; "" = no origin known)."""
+    from gateway.ingress_identity import clear_trusted_ingress
+    from gateway.injected_turn import clear_injected_turn
+    clear_trusted_ingress()
+    clear_injected_turn(release=False)  # a scope starts; the previous turn's release is clear_session_vars
     engage_session_context()
     values = (
         platform, source, chat_id, chat_type, chat_name, thread_id, user_id, user_id_alt,
@@ -202,6 +241,13 @@ def set_session_vars(
     tokens.append(_SESSION_ASYNC_DELIVERY.set(bool(async_delivery)))
     tokens.append(_SESSION_HISTORY_DELIVERY.set(_UNSET if session_history_delivery is None else session_history_delivery))
     tokens.append(_SESSION_TURN_EVENT.set(turn_event))
+    holder = _TurnSender(sender_role if sender_role in _SENDER_ROLES else "",
+                         str(user_id if sender_id is None else sender_id or ""))
+    tokens.append(_TURN_SENDER.set(holder))
+    tokens.append(_TURN_ORIGIN.set(str(turn_origin or "")))
+    tokens.append(_TURN_CHAT_SHARED.set(bool(shared_session)))
+    if session_key:
+        _TURN_SENDERS_BY_SESSION.setdefault(session_key, weakref.WeakSet()).add(holder)
     _runtime_cwd("set_session_cwd", cwd)
     return tokens
 
@@ -212,11 +258,18 @@ def clear_session_vars(tokens: list) -> None:
     goes back to ``_UNSET``: a cleared context is default-supported, not opted-out.  Wake
     capability goes back to ``_UNSET`` too — but for the opposite reason: a cleared context has
     declared nothing, and an undeclared capability FAILS CLOSED (#98619)."""
+    from gateway.ingress_identity import clear_trusted_ingress
+    from gateway.injected_turn import clear_injected_turn
+    clear_trusted_ingress()
+    clear_injected_turn()  # the turn's end: an unclaimed activated receipt goes back to noticed
     for var in _SESSION_VARS:
         var.set("")
     _SESSION_ASYNC_DELIVERY.set(_UNSET)
     _SESSION_HISTORY_DELIVERY.set(_UNSET)
     _SESSION_TURN_EVENT.set(None)
+    _TURN_CHAT_SHARED.set(False)
+    _TURN_ORIGIN.set(_UNSET)
+    _forget_turn_sender()
     _runtime_cwd("clear_session_cwd")
 
 
@@ -226,11 +279,18 @@ def reset_session_vars() -> None:
     task inherits A's already-set vars and a subprocess spawned before B binds would read A's
     identity.  ``_SESSION_ASYNC_DELIVERY`` and ``_SESSION_HISTORY_DELIVERY`` (outside ``_VAR_MAP``)
     are reset explicitly too."""
+    from gateway.ingress_identity import clear_trusted_ingress
+    from gateway.injected_turn import clear_injected_turn
+    clear_trusted_ingress()
+    clear_injected_turn(release=False)
     for var in _VAR_MAP.values():
         var.set(_UNSET)
     _SESSION_ASYNC_DELIVERY.set(_UNSET)
     _SESSION_HISTORY_DELIVERY.set(_UNSET)
     _SESSION_TURN_EVENT.set(None)
+    _TURN_CHAT_SHARED.set(False)
+    _TURN_ORIGIN.set(_UNSET)
+    _forget_turn_sender()
     _runtime_cwd("clear_session_cwd")
 
 
@@ -264,6 +324,130 @@ def bound_session_env(name: str) -> str:
     *name*, so a caller outside a turn never reads the process's (or another session's) values."""
     value = _bound_session_value(name)
     return "" if value is _UNSET else value
+
+
+def turn_origin() -> str:
+    """The current turn's trusted origin label (see ``_TURN_ORIGIN``), or "" when none is bound here."""
+    value = _TURN_ORIGIN.get()
+    return value if isinstance(value, str) else ""
+
+
+def _forget_turn_sender() -> None:
+    """Unbind this context's turn sender and drop it from the per-session registry."""
+    holder = _TURN_SENDER.get()
+    _TURN_SENDER.set(_UNSET)
+    if not isinstance(holder, _TurnSender):
+        return
+    for key, holders in list(_TURN_SENDERS_BY_SESSION.items()):
+        holders.discard(holder)
+        if not holders:
+            _TURN_SENDERS_BY_SESSION.pop(key, None)
+
+
+def rebind_turn_sender(sender_role: str = "", sender_id: str = "") -> None:
+    """A queued follow-up runs as the next turn in this same context: bind its own sender."""
+    holder = _TURN_SENDER.get()
+    if isinstance(holder, _TurnSender):
+        holder.role = sender_role if sender_role in _SENDER_ROLES else ""
+        holder.sender_id = str(sender_id or "")
+
+
+def _downgrade(holder: "_TurnSender") -> None:
+    holder.role, holder.sender_id = ("member" if holder.role else ""), ""
+
+
+def downgrade_turn_sender() -> None:
+    """Text of unknown origin joined this context's turn: no id, and "member" in a trusted group."""
+    holder = _TURN_SENDER.get()
+    if isinstance(holder, _TurnSender):
+        _downgrade(holder)
+
+
+def bind_followup_turn_sender(pending_event: Any, source: Any, interrupted: bool) -> None:
+    """A queued follow-up runs as the next turn in this same context. With its own event it gets
+    that event's trusted sender; an event-less follow-up of an interrupted turn carries interrupt
+    text of unknown origin, so it is downgraded (fail closed); a leftover steer keeps the sender."""
+    # The follow-up is another message (or none): the first turn's native proof is not its own.
+    from gateway.ingress_identity import clear_trusted_ingress
+    clear_trusted_ingress()
+    if pending_event is not None:
+        rebind_turn_sender(**turn_sender_vars(None, pending_event, source=source))
+    elif interrupted:
+        downgrade_turn_sender()
+
+
+def fold_turn_sender(session_key: str, sender: dict[str, str]) -> None:
+    """*sender* (``turn_sender_vars`` of a steered/redirected message) was folded into the running
+    turn(s) of *session_key*. Fail closed: a turn now carrying another sender's text (different id or
+    role, or no id) keeps no id and, in a trusted group, runs as "member" for the rest of the turn."""
+    role, sender_id = sender.get("sender_role", ""), sender.get("sender_id", "")
+    for holder in list(_TURN_SENDERS_BY_SESSION.get(session_key) or ()):
+        if not sender_id or (holder.role, holder.sender_id) != (role, sender_id):
+            if role and not holder.role:
+                holder.role = "member"
+            _downgrade(holder)
+
+
+def turn_sender_vars(context: Any, event: Any = None, source: Any = None) -> dict[str, str]:
+    """``set_session_vars`` kwargs for a gateway turn's trusted sender: the adapter-verified
+    ``source.sender_role`` (trusted groups), never message text. Merged senders count as "member"
+    with no id; a plugin-authored event has no human sender, so no role and no id. An automatic wake
+    (``event.internal``: a background result, heartbeat, goal or resume) was typed by nobody: the person it
+    belongs to stays its route and provenance, never fresh authority, so it counts as "member" too. *source*
+    defaults to ``context.source``; *event* to the context's ingress event."""
+    from agent.plugin_author import event_plugin_author
+    source = source if source is not None else context.source
+    event = event if event is not None else getattr(context, "_ingress_event", None)
+    role = str(getattr(source, "sender_role", None) or "")
+    sender_id = str(source.user_id) if getattr(source, "user_id", None) else ""
+    if event is not None and event_plugin_author(event) is not None:
+        role = sender_id = ""
+    elif event is not None and (getattr(event, "_mixed_senders", False) or getattr(event, "internal", False) is True):
+        role, sender_id = ("member" if role else ""), ""
+    return {"sender_role": role, "sender_id": sender_id}
+
+
+def turn_chat_is_shared() -> bool:
+    """Whether the bound turn's chat is one session all its participants share (``SessionSource.shared_session``)."""
+    return _TURN_CHAT_SHARED.get() is True
+
+
+def turn_sender_unknown() -> bool:
+    """Whether a turn is bound here that no verified person is asking in: mixed senders, or an automatic wake."""
+    holder = _TURN_SENDER.get()
+    return isinstance(holder, _TurnSender) and not holder.sender_id
+
+
+def turn_is_automatic_wake() -> bool:
+    """Whether the turn bound here is an automatic wake and nothing else: no plugin or bot wrote it, and no text was
+    folded into it since."""
+    from agent.plugin_author import event_plugin_author
+    event = _SESSION_TURN_EVENT.get()
+    # ``_input_joined`` must be there and False: an event that cannot say so proves nothing.
+    return (getattr(event, "internal", False) is True and getattr(event, "_input_joined", None) is False
+            and getattr(event, "_mixed_senders", False) is not True
+            and getattr(event, "user_id", None) != "" and event_plugin_author(event) is None
+            and not (getattr(event, "metadata", None) or {}).get("turn_author"))
+
+
+def turn_sender_changed(source: Any) -> bool:
+    """Whether the turn bound in THIS context no longer runs as *source*'s person: another sender's text, or text
+    of unknown origin, lowered it. With no turn bound here nothing vouches for the person, so True."""
+    holder = _TURN_SENDER.get()
+    if not isinstance(holder, _TurnSender):
+        return True
+    return (holder.role, holder.sender_id) != (
+        str(getattr(source, "sender_role", None) or ""), str(getattr(source, "user_id", None) or ""))
+
+
+def turn_sender_hook_kwargs() -> dict[str, str]:
+    """``{"sender_role", "sender_id"}`` of the turn bound in THIS context, for tool hooks: the
+    adapter-verified role ("owner"/"member", "" outside a trusted group or when unknown) and the
+    sender id from the transport. Both "" when no gateway turn is bound (CLI, cron)."""
+    holder = _TURN_SENDER.get()
+    if not isinstance(holder, _TurnSender):
+        return {"sender_role": "", "sender_id": ""}
+    return {"sender_role": holder.role, "sender_id": holder.sender_id}
 
 
 def get_session_env(name: str, default: str = "") -> str:

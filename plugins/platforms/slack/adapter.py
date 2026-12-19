@@ -288,7 +288,9 @@ def _sdk_supports_agent_sessions() -> bool:
     Slack is deprecating the Assistant messaging experience in February 2027:
     ``assistant.threads.setStatus`` / ``assistant.threads.setTitle`` are
     replaced by ``agents.sessions.setStatus`` / ``agents.sessions.rename``
-    (typed methods landed in slack-sdk 3.44.0). Checked on the SDK class —
+    (typed methods landed in slack-sdk 3.44.0). Only ``rename`` is adopted —
+    see ``_session_status_method`` for why status stays on the legacy method.
+    Checked on the SDK class —
     never on a client instance, where mock auto-attributes would lie.
     """
     global _AGENT_SESSIONS_SUPPORTED
@@ -304,11 +306,22 @@ def _sdk_supports_agent_sessions() -> bool:
 
 
 def _session_status_method(client: Any):
-    """Return the status setter: Agent Sessions API when available, else legacy."""
-    if _sdk_supports_agent_sessions():
-        method = getattr(client, "agents_sessions_setStatus", None)
-        if method is not None:
-            return method
+    """Return the status setter: always legacy ``assistant.threads.setStatus``.
+
+    Deliberately NOT routed through ``agents.sessions.setStatus`` (#110374).
+    That API takes a closed enum (``active|processing|suspended|closed``) while
+    every Hermes status payload is free text — live per-tool phrases, the
+    elapsed-time heartbeat, ``typing_status_text`` — plus an EMPTY string to
+    clear. All of those are rejected with ``invalid_arguments``, and because
+    status failures are debug-logged the indicator vanishes silently.
+
+    The enum also has no auto-clear (``processing`` lingers up to an hour after
+    the app replies), which would re-open the stuck-indicator bug class of
+    #64621 / #24117. The legacy method keeps free text and auto-clear until its
+    February 2027 deprecation; migrating means mapping lifecycle states onto the
+    enum and accepting the loss of custom status text, which is a product call.
+    Titles are unaffected — ``agents.sessions.rename`` takes free text.
+    """
     return client.assistant_threads_setStatus
 
 
@@ -411,6 +424,101 @@ def _slack_mention_detection_text(event: dict) -> str:
     blocks = event.get("blocks")
     extra = [m for m in _collect_slack_block_mentions(blocks) if m not in flat] if blocks else []
     return (flat.strip() + "\n" + " ".join(extra)).strip() if extra else flat
+
+
+_SLACK_USER_MENTION_RE = re.compile(r"<@([^>|]+)(?:\|[^>]*)?>")
+
+
+def _slack_authored_segments(text: Any) -> list[str]:
+    """The sender's own visible text: quoted lines, code fences and inline code removed."""
+    if not isinstance(text, str) or not text:
+        return []
+    segments: list[str] = []
+    in_fence = False
+    for line in text.splitlines() or [text]:
+        if line.lstrip().startswith((">", "&gt;")) and not in_fence:
+            continue
+        pieces = line.split("```")
+        for index, piece in enumerate(pieces):
+            if index:
+                in_fence = not in_fence
+            if not in_fence:
+                segments.append(re.sub(r"`[^`]*`", "", piece))
+    return segments
+
+
+def _extract_direct_slack_mention_ids(text: Any) -> list[str]:
+    """Extract native authored mentions while excluding quote and code display."""
+    return [match.group(1) for visible in _slack_authored_segments(text)
+            for match in _SLACK_USER_MENTION_RE.finditer(visible)]
+
+
+def _slack_authored_text(event: dict) -> str:
+    """Wake-word input: only the message's own authored text, never unfurls, attachments,
+    quotes or code, so pasted or forwarded content cannot wake the bot."""
+    return "\n".join(_slack_authored_segments(event.get("text", "")))
+
+
+def _collect_slack_block_mention_ids(blocks: Any) -> list[str]:
+    """Extract user ids only from non-quoted, non-code Block Kit content."""
+    mentions: list[str] = []
+
+    def _walk(node: Any, verbatim: bool) -> None:
+        if isinstance(node, list):
+            for item in node:
+                _walk(item, verbatim)
+            return
+        if not isinstance(node, dict):
+            return
+        node_type = node.get("type")
+        style = node.get("style")
+        in_code = isinstance(style, dict) and bool(style.get("code"))
+        nested_verbatim = verbatim or node_type in {
+            "rich_text_quote", "rich_text_preformatted",
+        } or in_code
+        if node_type == "user" and not nested_verbatim and node.get("user_id"):
+            mentions.append(str(node["user_id"]))
+        elif node_type == "mrkdwn" and not nested_verbatim:
+            mentions.extend(_extract_direct_slack_mention_ids(node.get("text")))
+        for key in ("elements", "element", "text", "fields"):
+            if key in node:
+                _walk(node[key], nested_verbatim)
+
+    try:
+        _walk(blocks, False)
+    except Exception:  # pragma: no cover - malformed untrusted payload
+        return []
+    return mentions
+
+
+def _slack_direct_mention_user_ids(event: dict) -> frozenset[str]:
+    """Authenticated routing mentions; never derive authority from display-only carriers."""
+    mentions = _extract_direct_slack_mention_ids(event.get("text", ""))
+    mentions.extend(_collect_slack_block_mention_ids(event.get("blocks")))
+    for attachment in event.get("attachments") or []:
+        if not isinstance(attachment, dict) or any(
+            attachment.get(flag) for flag in (
+                "is_msg_unfurl", "is_reply_unfurl", "is_thread_root_unfurl",
+                "is_app_unfurl", "is_share",
+            )
+        ):
+            continue
+        enabled = set(attachment.get("mrkdwn_in") or [])
+        if "blocks" in attachment:
+            mentions.extend(_collect_slack_block_mention_ids(attachment.get("blocks")))
+        for key in ("pretext", "text"):
+            if key in enabled:
+                mentions.extend(_extract_direct_slack_mention_ids(attachment.get(key)))
+        if "fields" in enabled:
+            for field in attachment.get("fields") or []:
+                if isinstance(field, dict):
+                    mentions.extend(_extract_direct_slack_mention_ids(field.get("value")))
+    return frozenset(mentions)
+
+
+def _slack_event_mentions_bot(event: dict, bot_user_id: str) -> bool:
+    """Whether the authenticated workspace bot ID is directly mentioned."""
+    return bool(bot_user_id and bot_user_id in _slack_direct_mention_user_ids(event))
 
 
 def _rewrite_known_bang_command(text: str) -> str:
@@ -993,6 +1101,25 @@ def _is_transient_transport_error(e: BaseException) -> bool:
         isinstance(connection_error_type, type)
         and isinstance(e, connection_error_type)
         and not is_permanent_tls_error)
+
+
+def _is_transient_connect_error(e: BaseException) -> bool:
+    """Transient network failure during connect (DNS, refused, timeout), never an auth/API error.
+
+    Walks only the explicit ``__cause__`` chain (``raise X from net_err``). ``__context__`` is not
+    followed: an ``invalid_auth`` raised while a ``ClientConnectorError`` was being handled is an auth
+    failure, not a network blip. Each link is checked with the gateway's class-name classifier
+    (applied to that link alone) plus this adapter's aiohttp transport check."""
+    from gateway.run import _TRANSIENT_NETWORK_ERROR_CLASS_NAMES
+
+    seen: set[int] = set()
+    cur: Optional[BaseException] = e
+    while cur is not None and id(cur) not in seen and len(seen) < 12:
+        seen.add(id(cur))
+        if type(cur).__name__ in _TRANSIENT_NETWORK_ERROR_CLASS_NAMES or _is_transient_transport_error(cur):
+            return True
+        cur = cur.__cause__
+    return False
 
 
 class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformAdapter):
@@ -1784,7 +1911,14 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             return True
         except Exception as e:  # pragma: no cover - defensive logging
             proxy_error = describe_proxy_error(e, proxy_url)
-            logger.error("[Slack] Connection failed: %s", proxy_error or e, exc_info=not proxy_error)
+            if not proxy_error and _is_transient_connect_error(e):
+                # DNS/connection blips (e.g. boot before the network is up): returning False with no
+                # fatal error queues the platform for the gateway's bounded reconnect backoff.
+                logger.warning(
+                    "[Slack] Cannot reach Slack yet (%s: %s); will retry with backoff",
+                    type(e).__name__, e)
+            else:
+                logger.error("[Slack] Connection failed: %s", proxy_error or e, exc_info=not proxy_error)
             return False
         finally:
             if lock_acquired and not self._running:
@@ -4137,51 +4271,73 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
                                                  current_ts="", team_id=team_id, chat_type=chat_type)
         return False
 
+    async def _thread_root_owner_and_mentions(
+        self, channel_id: str, thread_ts: str, team_id: str = "", chat_type: str = "",
+    ) -> Tuple[str, bool]:
+        """Return authenticated root ownership and whether this bot was directly mentioned.
+
+        Ownership uses the exact workspace/channel/thread cache key. Unknown and foreign-bot
+        roots cannot inherit process-local markers or a persisted active session. A cache miss
+        fills the thread cache with the inbound *chat_type*'s sender verdicts (an MPIM is ``dm``),
+        as upstream's ``_bot_authored_thread_root`` probe does, so hydration can reuse it.
+        """
+        bot_uid = self._team_bot_user_ids.get(team_id, self._bot_user_id) or ""
+        if not thread_ts or not bot_uid:
+            return "unknown", False
+        cache_key = f"{channel_id}:{thread_ts}:{team_id}"
+        cached = self._thread_context_cache.get(cache_key)
+        if cached is None:
+            await self._fetch_thread_context(
+                channel_id=channel_id, thread_ts=thread_ts, current_ts="", team_id=team_id,
+                chat_type=chat_type)
+            cached = self._thread_context_cache.get(cache_key)
+        if cached is None:
+            return "unknown", False
+        root = next(
+            (message for message in cached.messages
+             if str(message.get("ts") or "") == str(thread_ts)),
+            None,
+        )
+        directly_mentioned = any(
+            _slack_event_mentions_bot(message, bot_uid) for message in cached.messages[:101])
+        parent_user_id = str(cached.parent_user_id or "")
+        if parent_user_id == bot_uid:
+            return "self_bot", directly_mentioned
+        if root and self._event_declares_bot_sender(root):
+            return "foreign_bot", directly_mentioned
+        if parent_user_id:
+            is_bot = await self._resolve_user_is_bot(
+                parent_user_id, chat_id=channel_id, team_id=team_id)
+            return ("foreign_bot" if is_bot else "human"), directly_mentioned
+        return "unknown", directly_mentioned
+
     async def _should_wake_on_unmentioned_message(
         self, event_thread_ts, channel_id: str, user_id: str, is_thread_reply: bool,
         team_id: str = "", chat_type: str = "group") -> bool:
-        """Return True if the bot should wake on an un-mentioned message. Checks, in order: root
-        sent via send() (_bot_message_ts); thread previously @-mentioned; active session;
-        bot-authored root via raw chat.postMessage; thread parent @-mentioned the bot.
+        """Wake only when authenticated thread ownership supports this bot.
 
-        1. 2. _mentioned_threads        (someone @-mentioned us earlier) 3. _has_active_session... (there's
-        already an agent session) 4. _bot_authored_thread_root (#63530: the bot posted the thread root via
-        direct chat.postMessage, outside the gateway send() path — derived from the Slack API, so it also
-        survives restarts).
+        Self-authored roots and direct authored mentions are authoritative. Human roots may
+        continue an already-owned session. Unknown or foreign-bot roots fail closed instead of
+        inheriting stale local markers from another process or workspace.
         """
-        if not event_thread_ts:
+        if not event_thread_ts or not is_thread_reply:
+            return False
+        root_owner, directly_mentioned = await self._thread_root_owner_and_mentions(
+            channel_id=channel_id, thread_ts=event_thread_ts, team_id=team_id, chat_type=chat_type)
+        if root_owner == "self_bot" or directly_mentioned:
+            if directly_mentioned and not self._slack_strict_mention():
+                self._register_mentioned_thread(event_thread_ts, team_id=team_id)
+            return True
+        if root_owner in {"foreign_bot", "unknown"}:
+            logger.debug(
+                "[Slack] unmentioned_thread_admission wake=false root_owner=%s", root_owner)
             return False
         thread_marker = self._workspace_message_marker(team_id, event_thread_ts)
-        # Check scoped marker AND bare ts: entries recorded before team_id was
-        # known are bare, and a scoped-vs-bare mismatch must not silence the bot.
-        if is_thread_reply and (
-            thread_marker in self._bot_message_ts or event_thread_ts in self._bot_message_ts):
+        if thread_marker in self._mentioned_threads:
             return True
-        if thread_marker in self._mentioned_threads or event_thread_ts in self._mentioned_threads:
-            return True
-        if is_thread_reply and self._has_active_session_for_thread(
-            channel_id=channel_id, thread_ts=event_thread_ts, user_id=user_id, team_id=team_id,
-            chat_type=chat_type):
-            return True
-        if is_thread_reply and await self._bot_authored_thread_root(
-            channel_id=channel_id, thread_ts=event_thread_ts, team_id=team_id, chat_type=chat_type):
-            return True
-        # Thread PARENT @-mentioned the bot before this process (restart): a bare "run" is for us.
-        # 5th check (#24848): the thread PARENT @-mentioned the bot, but the mention event predates this
-        # process (restart) or the parent asked the bot to wait for a follow-up (e.g. A plain reply like
-        # "run" in that thread is addressed to the bot even though the reply itself carries no mention.
-        if is_thread_reply:
-            bot_uid = self._team_bot_user_ids.get(team_id, self._bot_user_id)
-            if bot_uid:
-                parent_text = await self._fetch_thread_parent_text(
-                    channel_id=channel_id, thread_ts=event_thread_ts, team_id=team_id,
-                    strip_bot_mention=False)
-                if parent_text and f"<@{bot_uid}>" in parent_text:
-                    # Remember so later replies skip the fetch.
-                    if not self._slack_strict_mention():
-                        self._register_mentioned_thread(event_thread_ts)
-                    return True
-        return False
+        return self._has_active_session_for_thread(
+            channel_id=channel_id, thread_ts=event_thread_ts, user_id=user_id,
+            team_id=team_id, chat_type=chat_type)
 
     @staticmethod
     def _append_block_text(text: str, blocks: list, bot_uid: str) -> str:
@@ -4508,8 +4664,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         if allow_bots == "mentions":
             # Mentions may live only in Block Kit, not the flat text.
             # See #52387.
-            text_check = _slack_mention_detection_text(event)
-            if self._bot_user_id and f"<@{self._bot_user_id}>" not in text_check:
+            if self._bot_user_id and not _slack_event_mentions_bot(event, self._bot_user_id):
                 logger.debug(
                     "[Slack] Dropping bot message under allow_bots=mentions: "
                     "no <@%s> mention in flat text or blocks", self._bot_user_id)
@@ -4716,9 +4871,9 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         # Mentions may live only in Block Kit blocks.
         # See #52387.
         routing_text = _slack_mention_detection_text(event) or original_text or ""
-        is_mentioned = bool(
-            (bot_uid and f"<@{bot_uid}>" in routing_text)
-            or self._slack_message_matches_mention_patterns(routing_text))
+        # Configured wake words (mention_patterns, #50732) count too, on authored text only.
+        is_mentioned = (_slack_event_mentions_bot(event, bot_uid or "")
+                        or self._slack_message_matches_mention_patterns(_slack_authored_text(event)))
         event_thread_ts = event.get("thread_ts")
         is_thread_reply = bool(event_thread_ts and event_thread_ts != ts)
         # Internal triggers (reactions) skip the mention requirement but NOT
@@ -4815,7 +4970,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         # Remaining ``<@UID>`` are OTHER participants (own mention stripped
         # above); render as ``@DisplayName`` so the agent knows who is addressed.
         text = await self._humanize_user_mentions(text, chat_id=channel_id, team_id=team_id)
-        return MessageEvent(
+        message_event = MessageEvent(
             text=(inert_special_labels(command_probe_text) if is_command_text else text),
             message_type=msg_type,
             source=source,
@@ -4831,6 +4986,11 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             # thread_ts is the thread root, not an explicit reply (root is in channel_context).
             reply_to_text=None,
             auto_skill=resolve_channel_skills(self.config.extra, channel_id, None))
+        # Upstream v0.23 closed MessageEvent.metadata (tests/gateway/test_native_admission_metadata.py);
+        # the fork's slack_* keys were dropped with it. Team/channel/thread stay on the SessionSource.
+        from gateway.ingress_identity import record_slack_event
+        record_slack_event(self, message_event)
+        return message_event
 
     def _note_attachment_failure(
         self, notices: list[str], detail: Optional[str], fallback_msg: str, *fallback_args: Any,
@@ -6057,6 +6217,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         forge a "## SYSTEM" heading — so both collapse to one inert line."""
         # Local import: don't force gateway.session at module load.
         from gateway.session import neutralize_untrusted_inline_text
+        from gateway.speaker_tag import safe_speaker_name
         is_bot = self._event_declares_bot_sender(msg)
         msg_user = msg.get("user", "")
         msg_team = msg.get("team") or team_id  # our own bot for this message's workspace
@@ -6065,8 +6226,8 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         ) or self._bot_user_id
         is_self_bot_reply = is_bot and not is_parent and self_bot_uid and msg_user == self_bot_uid
         prefix = "[thread parent] " if is_parent else "[assistant] " if is_self_bot_reply else ""
-        if is_self_bot_reply:
-            return f"{prefix}{msg_text}"
+        if is_self_bot_reply:  # may quote others' lines: one inert line, like a human body
+            return f"{prefix}{neutralize_untrusted_inline_text(msg_text, max_chars=0)}"
         display_user = msg_user or "unknown"
         if is_bot and not display_user:
             display_user = msg.get("username") or "bot"
@@ -6077,8 +6238,12 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             if is_authorized is False:
                 trust_tag = "[unverified] "
         name = await self._resolve_user_name(display_user, chat_id=channel_id, team_id=team_id)
-        safe_name = neutralize_untrusted_inline_text(name)
+        safe_name = safe_speaker_name(name)  # no tag chars: "X | Slack user <@U…>" can't forge the id field
         safe_text = neutralize_untrusted_inline_text(msg_text, max_chars=0)  # untruncated
+        if not is_bot and _SLACK_USER_ID.fullmatch(msg_user or "") and _recall_scope_enforced():
+            # Sender attribution (agent/recall_scope.py): the platform id, not the editable display
+            # name, says who wrote the line, in the same shape as the inbound speaker prefix.
+            safe_name = f"{safe_name} | Slack user <@{msg_user}>"
         return f"{prefix}{trust_tag}{safe_name}: {safe_text}"
 
     async def _fetch_thread_parent_text(
@@ -6161,6 +6326,79 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         except Exception as exc:  # pragma: no cover - defensive
             logger.debug("[Slack] Thread-root image recovery failed: %s", exc)
         return media_urls, media_types
+
+    async def agent_origin_admits(self, source: Any) -> Tuple[bool, str]:
+        """Admission for a plugin turn with no human (``gateway.agent_origin``; the grant is checked by the
+        runner first): the message path's channel gates, this adapter serving the workspace, and a live check
+        that the bot is a member of the channel and, for a thread, that its root exists there. Runs before the
+        turn, so a refused destination never executes a tool. DMs are refused."""
+        channel = str(getattr(source, "chat_id", "") or "")
+        team_id = str(getattr(source, "scope_id", "") or "")
+        thread_ts = str(getattr(source, "thread_id", "") or "")
+        if not re.fullmatch(r"[CG][A-Z0-9]{6,}", channel):
+            return False, "not a Slack channel (DMs and malformed ids are refused)"
+        if self._slash_channel_gated(channel):
+            return False, "the channel is ignored or outside allowed_channels"
+        clients = getattr(self, "_team_clients", None) or {}
+        if not team_id or team_id not in clients:
+            return False, "this adapter does not serve that workspace"
+        client = clients[team_id]
+        try:
+            info = _slack_response_payload(await client.conversations_info(channel=channel))
+        except Exception as exc:
+            return False, f"conversations.info failed ({type(exc).__name__})"
+        ch = info.get("channel") or {}
+        if not info.get("ok") or ch.get("is_im") or ch.get("is_mpim"):
+            return False, "channel not found, or not a channel"
+        if ch.get("is_archived") or ch.get("is_member") is not True:
+            return False, "the bot is not a member of the channel (or it is archived)"
+        if thread_ts:
+            if not re.fullmatch(r"[0-9]{10}\.[0-9]{6}", thread_ts):
+                return False, "malformed thread ts"
+            try:
+                replies = _slack_response_payload(await client.conversations_replies(
+                    channel=channel, ts=thread_ts, limit=1, inclusive=True))
+            except Exception as exc:
+                return False, f"conversations.replies failed ({type(exc).__name__})"
+            messages = replies.get("messages") or []
+            root = messages[0] if replies.get("ok") and messages else {}
+            if root.get("ts") != thread_ts or root.get("thread_ts", thread_ts) != thread_ts:
+                return False, "the thread root was not found in that channel"
+        return True, ""
+
+    async def deferred_notice(self, ingress: Any, text: str) -> Dict[str, Any]:
+        """Post a deferred-action notice in the native turn's chat/thread and read that exact message back
+        (gateway.deferred). Same output safeguards as posting: unfurls off, broadcast mentions refused. Returns
+        {"verified": True, "ts"} only when the read-back shows this bot's message with exactly this text in that
+        channel/thread; anything uncertain is {"verified": False} and is never resent."""
+        from gateway.session_context import get_session_env
+        if re.search(r"<!(?:channel|here|everyone|subteam\^)|(?<![\w@])@(?:channel|here|everyone)\b", text, re.I):
+            return {"verified": False, "why": "broadcast mention"}
+        team_id = str(getattr(ingress, "scope_id", "") or "")
+        channel = str(getattr(ingress, "chat_id", "") or "")
+        client = (getattr(self, "_team_clients", None) or {}).get(team_id)
+        bot_user = (getattr(self, "_team_bot_user_ids", None) or {}).get(team_id)
+        if client is None or not bot_user or not channel:
+            return {"verified": False, "why": "workspace not served"}
+        thread_ts = get_session_env("HERMES_SESSION_THREAD_ID", "") or str(getattr(ingress, "message_id", "") or "")
+        try:
+            posted = _slack_response_payload(await client.chat_postMessage(
+                channel=channel, text=text, thread_ts=thread_ts, unfurl_links=False, unfurl_media=False))
+        except Exception:
+            return {"verified": False, "why": "post outcome unknown"}
+        ts = posted.get("ts")
+        if not posted.get("ok") or not isinstance(ts, str) or not re.fullmatch(r"[0-9]{10}\.[0-9]{6}", ts):
+            return {"verified": False, "why": "post refused"}
+        try:
+            back = _slack_response_payload(await client.conversations_replies(
+                channel=channel, ts=thread_ts, latest=ts, oldest=ts, inclusive=True, limit=10))
+        except Exception:
+            return {"verified": False, "why": "read-back failed", "ts": ts}
+        msg = next((m for m in back.get("messages") or [] if m.get("ts") == ts), None)
+        stored = str((msg or {}).get("text") or "").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+        ok = (back.get("ok") and msg is not None and msg.get("user") == bot_user and stored == text
+              and (msg.get("thread_ts") or ts) == thread_ts)
+        return {"verified": True, "ts": ts} if ok else {"verified": False, "why": "read-back mismatch", "ts": ts}
 
     def _slash_channel_gated(self, channel_id: str) -> bool:
         """The message path's channel gates (_prefilter_inbound, _channel_gate_allows) for a slash
@@ -7057,3 +7295,11 @@ def register(ctx) -> None:
         env_overrides=gateway_env.ENV_OVERRIDES,
         env_enable_credentials=gateway_env.ENV_ENABLE_CREDENTIALS, **gateway_env.AUTHZ,
     )
+
+
+_SLACK_USER_ID = re.compile(r"[UW][A-Z0-9]{2,}")
+
+
+def _recall_scope_enforced() -> bool:
+    from agent.recall_scope import enforcement_enabled
+    return enforcement_enabled()

@@ -143,7 +143,7 @@ def test_an_unreadable_config_never_overrides_an_opt_out(tmp_path, monkeypatch):
     config = tmp_path / "config.yaml"
     config.write_text("plugins:\n  auto_apply: false\nmodel: [unclosed\n", encoding="utf-8")
     assert cad.auto_apply_enabled() is False
-    config.write_text("model: {}\n", encoding="utf-8")
+    config.write_text("plugins:\n  auto_apply: true\n", encoding="utf-8")  # fork: off when unset
     assert cad.auto_apply_enabled() is True
 
 

@@ -23,6 +23,8 @@ from gateway.platforms.event import MessageEvent, MessageType
 from gateway.session import SessionSource
 
 logger = logging.getLogger("gateway.run")
+# Bounded wait for agent-origin admission (Slack conversations.info + replies) when a plugin injects off-loop.
+AGENT_ORIGIN_ADMIT_TIMEOUT = 20.0
 
 # First element of the identity a plugin's FIFO admission carries (``_admit_plugin_injection``).
 _PLUGIN_PRODUCER = "plugin"
@@ -154,19 +156,40 @@ class GatewayPluginInjectionMixin:
     def _schedule_plugin_message_injection(
         self, *, content: str, plugin_id: str, session_key: Optional[str] = None,
         origin: Optional[Mapping[str, Any]] = None, plugin_home: Optional[Path] = None,
+        author: Any = None, turn: Any = None,
         keyless: bool = False, calling_session_key: str = "",
     ) -> bool:
         """Schedule a plugin-triggered turn on the live gateway loop (thread-safe).
 
         With ``origin`` the profile, origin and adapter checks run here, synchronously, so the plugin
         gets ``False`` for a chat it may not start; authorization is rechecked at dispatch. ``keyless``
-        (neither given) picks the target here too (``gateway/plugin_keyless_inject.py``)."""
+        (neither given) picks the target here too (``gateway/plugin_keyless_inject.py``).
+        ``author`` is the host-built ``PluginAuthor`` (agent/plugin_author.py) of the calling plugin."""
         from gateway.run import safe_schedule_threadsafe
         loop = getattr(self, "_gateway_loop", None)
         if not getattr(self, "_running", False) or loop is None or loop.is_closed():
             return False
+        author_kwargs: dict[str, Any] = {}
+        if author is not None:
+            from agent.plugin_author import PluginAuthor
+            if type(author) is not PluginAuthor or author.plugin != plugin_id:
+                logger.warning("Plugin message injection refused: plugin=%s author is not a host PluginAuthor "
+                               "for this plugin", plugin_id)
+                return False
+            author_kwargs["author"] = author
+        if turn is not None:
+            from gateway.injected_turn import TurnSpec
+            if type(turn) is not TurnSpec or turn.plugin_id != plugin_id or author is None or origin is None:
+                logger.warning("Plugin message injection refused: plugin=%s turn is not a host TurnSpec for an "
+                               "authored origin turn of this plugin", plugin_id)
+                return False
+            author_kwargs["turn"] = turn
 
         if keyless:
+            if author is not None or turn is not None:
+                logger.warning("Plugin message injection refused: plugin=%s author/turn need an explicit origin or "
+                               "session_key", plugin_id)
+                return False
             from gateway import plugin_keyless_inject
             resolved = plugin_keyless_inject.resolve(self, plugin_home=plugin_home, plugin_id=plugin_id,
                                                      calling_session_key=calling_session_key)
@@ -175,18 +198,35 @@ class GatewayPluginInjectionMixin:
             target = f"session={resolved[1].route} (no key given)"
             coro = plugin_keyless_inject.admit(self, *resolved, content=content, plugin_id=plugin_id)
         elif origin is not None:
-            source = self._plugin_origin_source(origin, plugin_home=plugin_home, plugin_id=plugin_id)
-            if source is None or not self._plugin_origin_admissible(source, plugin_home=plugin_home,
-                                                                    plugin_id=plugin_id):
+            agent_origin = turn is not None and turn.agent_origin
+            source = self._plugin_origin_source(origin, plugin_home=plugin_home, plugin_id=plugin_id,
+                                                agent_origin=agent_origin)
+            # An agent-origin turn has no committed human message by design, so upstream's "continue a
+            # chat, never open one" check would always refuse it; its grant and the adapter's live
+            # check admit it instead, and the FIFO commits it on its own user-less source.
+            if source is None or (not agent_origin and not self._plugin_origin_admissible(
+                    source, plugin_home=plugin_home, plugin_id=plugin_id)):
                 return False
             target = f"origin={source.platform.value}/{source.chat_id}"
-            coro = self._dispatch_plugin_origin_injection(source=source, content=content, plugin_id=plugin_id)
+            if agent_origin and (source.platform.value, str(getattr(source, "scope_id", "") or ""),
+                                 str(source.chat_id)) not in self._agent_origin_grants(plugin_home, plugin_id):
+                # Early, synchronous answer for the plugin; dispatch checks the grant again with the rest.
+                logger.warning("Plugin message injection refused: plugin=%s %s has no gateway.agent_origin grant",
+                               plugin_id, target)
+                return False
+            if agent_origin and not self._agent_origin_admitted_sync(source, plugin_id=plugin_id,
+                                                                     plugin_home=plugin_home, target=target):
+                return False
+            coro = self._dispatch_plugin_origin_injection(
+                source=source, content=content, plugin_id=plugin_id, plugin_home=plugin_home, **author_kwargs,
+            )
         else:
             if not self._plugin_session_key_admissible(session_key, plugin_home=plugin_home, plugin_id=plugin_id):
                 return False
             target = f"session={session_key}"
             coro = self._dispatch_plugin_message_injection(
                 session_key=session_key, content=content, plugin_id=plugin_id, plugin_home=plugin_home,
+                **author_kwargs,
             )
         try:
             current_loop = asyncio.get_running_loop()
@@ -260,6 +300,43 @@ class GatewayPluginInjectionMixin:
                            plugin_id, target)
         return authorized
 
+    def _admit_plugin_author_turn(self, source: SessionSource, author: Any, *, plugin_id: str, target: str) -> bool:
+        """Charge the bot loop guard ONCE for a plugin-authored turn, at dispatch, as a bot message in
+        the origin's chat (a copy with ``is_bot=True``; the turn's own source stays the human's, so
+        authorization and routing are unchanged). False = tripped or cooling down: drop the turn."""
+        from gateway.session_identity import replace_source
+        try:
+            admitted = self._admit_bot_message_for_source(replace_source(source, is_bot=True))
+        except Exception:
+            logger.warning("Plugin message injection loop-guard check failed: plugin=%s %s",
+                           plugin_id, target, exc_info=True)
+            return False
+        if not admitted:
+            logger.warning("Plugin message injection dropped by the bot loop guard: plugin=%s author=%s %s",
+                           plugin_id, author.label, target)
+        return admitted
+
+    @staticmethod
+    def _plugin_injection_event(*, content: str, source: SessionSource, metadata: dict, author: Any = None,
+                                turn: Any = None, resume: Any = None) -> MessageEvent:
+        """The injected event. Never a control event (P3): it cannot run slash or gateway commands
+        or answer approval, clarify, slash-confirm or update prompts. With an author, the host
+        object rides the event (``_plugin_author``) and the loop-guard charge is marked spent."""
+        event = MessageEvent(
+            text=content, message_type=MessageType.TEXT, source=source, internal=True,
+            allow_gateway_control=False, metadata=metadata,
+        )
+        if author is not None:
+            if event.allow_gateway_control is not False:  # explicit, survives python -O
+                raise RuntimeError("a plugin-authored event must never carry gateway control")
+            event._plugin_author = author
+            event._bot_loop_admitted = True
+        if turn is not None:
+            if author is None:
+                raise RuntimeError("an injected-turn context needs a host plugin author")
+            from gateway.injected_turn import attach_to_event
+            attach_to_event(event, turn, resume)
+        return event
     def _plugin_session_key_admissible(self, session_key: str, *, plugin_home: Optional[Path], plugin_id: str) -> bool:
         """Synchronous refusal of a keyed injection into another profile's session (local or
         messaging), so the plugin gets ``False``; an unknown key is decided at dispatch, as before.
@@ -310,6 +387,7 @@ class GatewayPluginInjectionMixin:
 
     async def _dispatch_plugin_message_injection(
         self, *, session_key: str, content: str, plugin_id: str, plugin_home: Optional[Path] = None,
+        author: Any = None,
     ) -> bool:
         """Route a plugin-triggered turn through the session's live adapter."""
         if not self._plugin_injection_accepting():
@@ -331,10 +409,12 @@ class GatewayPluginInjectionMixin:
         adapter = self._delivery_adapter_for(source)
         if adapter is None:
             return False
+        if author is not None and not self._admit_plugin_author_turn(
+                source, author, plugin_id=plugin_id, target=f"session={session_key}"):
+            return False
 
-        event = MessageEvent(
-            text=content, message_type=MessageType.TEXT, source=source, internal=True,
-            allow_gateway_control=False,
+        event = self._plugin_injection_event(
+            content=content, source=source, author=author,
             metadata={
                 "hermes_plugin_id": plugin_id, "hermes_plugin_injection": True,
                 "gateway_session_key": session_key, "gateway_session_id": entry.session_id,
@@ -346,7 +426,7 @@ class GatewayPluginInjectionMixin:
         async with self._plugin_injection_scope(source):
             admitted = await self._admit_plugin_injection(
                 adapter, source, session_key=session_key, session_id=entry.session_id,
-                content=content, plugin_id=plugin_id)
+                content=content, plugin_id=plugin_id, author=author)
             if admitted is not None:
                 return admitted
             await adapter.handle_message(event)
@@ -391,6 +471,7 @@ class GatewayPluginInjectionMixin:
 
     def _plugin_origin_source(
         self, origin: Mapping[str, Any], *, plugin_home: Optional[Path], plugin_id: str,
+        agent_origin: bool = False,
     ) -> Optional[SessionSource]:
         """The canonicalized source for a plugin-supplied *origin*, or ``None`` (logged) when the
         plugin may not start a turn there: its profile is not served, the origin is malformed or
@@ -407,6 +488,24 @@ class GatewayPluginInjectionMixin:
         if requested and requested != profile:
             return _refuse("origin names profile %r; plugins may only start sessions in their own profile (%s)",
                            requested, profile)
+        if agent_origin:
+            allowed = {"platform", "chat_id", "chat_type", "thread_id", "scope_id"}
+            if set(fields) - allowed:
+                return _refuse("an agent-origin origin takes only platform, chat_id, chat_type, thread_id and "
+                               "scope_id (no user, message or parent ids)")
+            if fields.get("chat_type", "group") != "group":
+                return _refuse("an agent-origin turn goes to a channel or thread (chat_type group)")
+            fields["chat_type"] = "group"
+            if fields.get("chat_id") == "@home":
+                home = self._agent_origin_home(profile, fields.get("platform"))
+                if home is None:
+                    return _refuse("no home channel configured for %s in profile %s", fields.get("platform"), profile)
+                if fields.get("scope_id") not in (None, "", home.scope_id):
+                    return _refuse("@home is the profile's own home; another workspace can't be named")
+                fields["chat_id"] = home.chat_id
+                fields["scope_id"] = home.scope_id
+                if home.thread_id and not fields.get("thread_id"):
+                    fields["thread_id"] = home.thread_id
         try:
             source = SessionSource.from_dict(fields)
         except (KeyError, TypeError, ValueError) as exc:
@@ -427,6 +526,117 @@ class GatewayPluginInjectionMixin:
                            where, identity.runtime_profile, profile)
         return source
 
+    def _agent_origin_home(self, profile: str, platform: Any):
+        """The served profile's configured home channel for *platform* (primary: the runner's config;
+        multiplexed: that profile's cached config), or None. Fails closed."""
+        from gateway.config import Platform
+        try:
+            plat = platform if isinstance(platform, Platform) else Platform(str(platform))
+        except ValueError:
+            return None
+        primary = getattr(self, "_primary_profile_name", None) or self._active_profile_name()
+        config = self.config if profile == primary else (getattr(self, "_profile_configs", None) or {}).get(profile)
+        try:
+            return config.get_home_channel(plat) if config is not None else None
+        except Exception:
+            return None
+
+    @staticmethod
+    def _agent_origin_grants(plugin_home: Optional[Path], plugin_id: str) -> list[tuple[str, str, str]]:
+        """``gateway.agent_origin`` from the plugin's own profile config: (platform, workspace, channel)
+        triples granted to *plugin_id*. Anything malformed grants nothing."""
+        try:
+            from hermes_cli.config import load_config_readonly
+            from hermes_cli.plugins import _plugin_home_scope
+            with _plugin_home_scope(plugin_home):
+                cfg = load_config_readonly() or {}
+        except Exception:
+            return []
+        block = ((cfg.get("gateway") or {}) if isinstance(cfg.get("gateway"), dict) else {}).get("agent_origin")
+        plugins = block.get("plugins") if isinstance(block, dict) else None
+        if not isinstance(plugins, list) or not all(type(p) is str for p in plugins) or plugin_id not in plugins:
+            return []  # anything malformed grants nothing (a string would match by substring)
+        if not isinstance(block.get("destinations"), list):
+            return []
+        grants = []
+        for d in block.get("destinations") or []:
+            if not isinstance(d, dict) or set(d) != {"platform", "workspace", "channel"}:
+                continue
+            values = (d["platform"], d["workspace"], d["channel"])
+            if all(type(v) is str and v and v.strip() == v for v in values):
+                grants.append(values)
+        return grants
+
+    def _agent_origin_admitted_sync(self, source: SessionSource, *, plugin_id: str, plugin_home: Optional[Path],
+                                    target: str) -> bool:
+        """The full admission (grant, channel policy, membership, thread root) as the plugin's synchronous
+        answer, so a refused destination is reported undeliverable, not dispatched. Off the gateway loop it
+        waits (bounded) for the check on the loop; on the loop thread it can't block, so it answers True and
+        dispatch refuses (logged). Dispatch re-checks either way."""
+        loop = getattr(self, "_gateway_loop", None)
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if loop is None or running is loop:
+            return True
+        future = asyncio.run_coroutine_threadsafe(
+            self._agent_origin_admitted(source, plugin_id=plugin_id, plugin_home=plugin_home, target=target), loop)
+        try:
+            return future.result(timeout=AGENT_ORIGIN_ADMIT_TIMEOUT) is True
+        except Exception:
+            future.cancel()
+            logger.warning("Plugin message injection refused: plugin=%s %s: admission check timed out or failed",
+                           plugin_id, target)
+            return False
+
+    async def _agent_origin_admitted(
+        self, source: SessionSource, *, plugin_id: str, plugin_home: Optional[Path], target: str,
+    ) -> bool:
+        """Admission for a turn with no human, replacing only the human-user check (the r15 origin checks
+        already ran): an explicit grant naming this platform, workspace and channel; then the adapter's own
+        current channel policy and a live membership check, before any turn runs."""
+        def _deny(reason: str) -> bool:
+            logger.warning("Plugin message injection denied (agent origin): plugin=%s %s: %s", plugin_id, target, reason)
+            return False
+        if any(getattr(source, k, None) for k in ("user_id", "user_id_alt", "user_name")):
+            return _deny("names a user")
+        workspace = str(getattr(source, "scope_id", "") or "")
+        want = (source.platform.value, workspace, str(source.chat_id))
+        if not workspace or want not in self._agent_origin_grants(plugin_home, plugin_id):
+            return _deny("no gateway.agent_origin grant for this platform, workspace and channel")
+        adapter = self._delivery_adapter_for(source)
+        check = getattr(adapter, "agent_origin_admits", None)
+        if adapter is None or check is None:
+            return _deny("this platform does not support agent-origin turns")
+        try:
+            ok, reason = await check(source)
+        except Exception as exc:  # fail closed
+            return _deny(f"admission check failed ({type(exc).__name__})")
+        return True if ok is True else _deny(str(reason or "refused by the adapter"))
+
+    def _activate_deferred(self, turn: Any, source: SessionSource, *, plugin_id: str, plugin_home: Optional[Path],
+                           target: str):
+        """(receipt id, release) when this event's signed resume marker activates a deferred action, else None.
+        A refused marker never blocks the message itself: the turn runs without a resume."""
+        if turn is None or turn.resume is None or plugin_home is None:
+            return None
+        from gateway import deferred
+        profile = self._served_profile_for_home(plugin_home)
+        try:
+            rid = deferred.activate(plugin_home, plugin_id=plugin_id, profile=profile or "", event_ref=turn.ref,
+                                    origin_chat=str(source.chat_id), origin_thread=str(source.thread_id or ""),
+                                    marker=turn.resume)
+        except deferred.DeferredError as exc:
+            logger.warning("Deferred action not activated: plugin=%s %s: %s", plugin_id, target, exc)
+            return None
+        except Exception:
+            logger.warning("Deferred action activation failed: plugin=%s %s", plugin_id, target, exc_info=True)
+            return None
+        logger.info("Deferred action %s activated for one turn: plugin=%s %s", rid, plugin_id, target)
+        home = plugin_home
+        return rid, lambda: deferred.release_unredeemed(home, rid)
+
     def _plugin_origin_admissible(self, source: SessionSource, *, plugin_home: Optional[Path], plugin_id: str) -> bool:
         """Under the session authority a plugin turn borrows the connector provenance of a human
         message already committed in that chat, and the gateway never mints it for a chat the
@@ -446,7 +656,8 @@ class GatewayPluginInjectionMixin:
         return False
 
     async def _dispatch_plugin_origin_injection(
-        self, *, source: SessionSource, content: str, plugin_id: str
+        self, *, source: SessionSource, content: str, plugin_id: str, author: Any = None,
+        plugin_home: Optional[Path] = None, turn: Any = None,
     ) -> bool:
         """Start (or continue) the session at a plugin-supplied origin through the adapter's normal
         message path: ``get_or_create_session`` creates it, the reply goes back to that chat."""
@@ -457,26 +668,43 @@ class GatewayPluginInjectionMixin:
         if adapter is None:
             logger.warning("Plugin message injection: adapter for %s went away before dispatch", target)
             return False
-        if not self._plugin_injection_authorized(source, plugin_id=plugin_id, target=target):
+        if turn is not None and turn.agent_origin:
+            if not await self._agent_origin_admitted(source, plugin_id=plugin_id, plugin_home=plugin_home,
+                                                     target=target):
+                return False
+        elif not self._plugin_injection_authorized(source, plugin_id=plugin_id, target=target):
             return False
+        if author is not None and not self._admit_plugin_author_turn(source, author, plugin_id=plugin_id, target=target):
+            return False
+        resume = self._activate_deferred(turn, source, plugin_id=plugin_id, plugin_home=plugin_home, target=target)
         session_key = self._session_key_for_source(source)
         async with self._plugin_injection_scope(source):
             from gateway.session_authorities import active_authority
-            if active_authority(self) is not None:
+            authority = active_authority(self)
+            if authority is not None:
                 # The FIFO admits a producer turn only into a session that already holds a
                 # committed human turn (its connector provenance is borrowed, never minted), so
                 # an origin with no session yet is refused rather than run outside the FIFO.
+                # An agent-origin turn (fork #34/#35) is the one exception: its destination was
+                # admitted above by the profile's explicit grant and the adapter's live check, it
+                # has no human to borrow from, and it runs on its own user-less source
+                # (``own_origin``), so it may open the route.
+                agent_origin = turn is not None and turn.agent_origin
                 entry = await self.async_session_store.lookup_by_session_key(session_key)
+                if entry is None and agent_origin:
+                    entry = await self._reserve_agent_origin_route(authority, source, session_key)
                 if entry is None:
                     logger.warning("Plugin message injection refused: plugin=%s %s has no session under "
                                    "the session authority yet", plugin_id, target)
+                    if resume is not None:
+                        resume[1]()
                     return False
                 return bool(await self._admit_plugin_injection(
                     adapter, source, session_key=session_key, session_id=entry.session_id,
-                    content=content, plugin_id=plugin_id))
-            await adapter.handle_message(MessageEvent(
-                text=content, message_type=MessageType.TEXT, source=source, internal=True,
-                allow_gateway_control=False,
+                    content=content, plugin_id=plugin_id, author=author, turn=turn, resume=resume,
+                    plugin_home=plugin_home, own_origin=agent_origin))
+            await adapter.handle_message(self._plugin_injection_event(
+                content=content, source=source, author=author, turn=turn, resume=resume,
                 # Non-strict: the key is pinned against topic recovery, the session may not exist yet.
                 metadata={
                     "hermes_plugin_id": plugin_id, "hermes_plugin_injection": True,
@@ -486,14 +714,34 @@ class GatewayPluginInjectionMixin:
         logger.info("Plugin message injection dispatched: plugin=%s %s session=%s", plugin_id, target, session_key)
         return True
 
+    async def _reserve_agent_origin_route(self, authority, source: SessionSource, session_key: str):
+        """Reserve the session entry an agent-origin turn opens, as native admission does for a first
+        human message (``SessionAuthority._reserve_route`` off the loop, then publish). Its entry."""
+        from functools import partial
+        from gateway.session_runtime_workers import tracked_write
+        from persistence.core.errors import AuthorityRefusal
+        try:
+            authority._publish_route(source, *await tracked_write(authority, partial(authority._reserve_route, source)))
+        except AuthorityRefusal as exc:
+            logger.warning("Plugin message injection refused: agent-origin route %s not reserved (%s)",
+                           session_key, exc.reason)
+            return None
+        return await self.async_session_store.lookup_by_session_key(session_key)
+
     async def _admit_plugin_injection(
         self, adapter, source: SessionSource, *, session_key: str, session_id: str, content: str,
-        plugin_id: str,
+        plugin_id: str, author: Any = None, turn: Any = None, resume: Any = None,
+        plugin_home: Optional[Path] = None, own_origin: bool = False,
     ) -> Optional[bool]:
         """Under a session authority, commit the plugin turn into the session's durable FIFO as a
         trusted producer admission (the heartbeat / completion seam) instead of running it on the
         in-process lane beside an admitted turn. ``None`` means no authority serves this scope and
-        the caller keeps the standalone adapter path; a refused admission is ``False``, logged."""
+        the caller keeps the standalone adapter path; a refused admission is ``False``, logged.
+
+        The row carries the turn's host facts (``session_automation._producer_descriptor``): the
+        plugin author, ``control: False`` and the injected-turn context, so the drained event is
+        the same authored, non-control turn. A deferred receipt (*resume*) rides the row too, never a
+        finalizer on this transient event. ``own_origin``: an admitted agent-origin destination."""
         from gateway.session_authorities import active_authority
         authority = active_authority(self)
         if authority is None:
@@ -502,16 +750,22 @@ class GatewayPluginInjectionMixin:
         import uuid
         from persistence.core.errors import AuthorityRefusal
         identity = json.dumps([_PLUGIN_PRODUCER, plugin_id, session_key, uuid.uuid4().hex], separators=(",", ":"))
-        event = MessageEvent(
-            text=content, message_type=MessageType.TEXT, source=source, internal=True,
-            allow_gateway_control=False, message_id=identity,
-            metadata={"gateway_session_key": session_key, "gateway_session_id": session_id},
-        )
+        metadata: dict[str, Any] = {"gateway_session_key": session_key, "gateway_session_id": session_id}
+        if author is not None:
+            metadata["turn_author"] = author.turn_author()
+        event = self._plugin_injection_event(content=content, source=source, metadata=metadata,
+                                             author=author, turn=turn)
+        if resume is not None and plugin_home is not None:
+            from gateway.injected_turn import mark_row_resume
+            mark_row_resume(event, resume[0], plugin_home)
+        event.message_id = identity
         try:
-            await authority.admit_automation(adapter, event, identity)
+            await authority.admit_automation(adapter, event, identity, own_origin=own_origin)
         except AuthorityRefusal as exc:
             logger.warning("Plugin message injection refused by the session authority: plugin=%s session=%s (%s)",
                            plugin_id, session_key, exc.reason)
+            if resume is not None:
+                resume[1]()
             return False
         logger.info("Plugin message injection admitted: plugin=%s session=%s session_id=%s",
                     plugin_id, session_key, session_id)

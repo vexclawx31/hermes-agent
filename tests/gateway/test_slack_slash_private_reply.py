@@ -793,6 +793,8 @@ class TestSlashOwnerScope:
         turn_ctx._cleanup_adapter, turn_ctx._cleanup_msg_ids, turn_ctx._cleanup_progress = None, [], False
 
         async def dispatch(opening):
+            from gateway.session_context import set_session_vars
+            set_session_vars(platform="slack", user_id="U1", session_key=turn_ctx.session_key)  # the opener's own turn
             turn_ctx.source = opening.source
             runner._session_state(turn_ctx.session_key).turn.event = opening
             if row == "other_sender":

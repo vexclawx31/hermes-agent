@@ -350,7 +350,9 @@ class PluginContext(PluginCapabilityCtxMixin, PluginIdleTaskCtxMixin):
     ) -> dict[str, Any]:
         """Call ``tool`` on MCP ``server`` synchronously through :mod:`tools.mcp.client`'s native client
         (same trust gates, breaker, reconnect — never a parallel connection). Servers not in
-        ``plugins.entries.<plugin_id>.mcp_allowlist`` raise ``PermissionError`` (default-deny). ``timeout``
+        ``plugins.entries.<plugin_id>.mcp_allowlist`` raise ``PermissionError`` (default-deny), and so
+        do tool names the connection does not advertise or that the model-facing
+        ``mcp_servers.<server>.tools.include``/``exclude`` hides (fail-closed). ``timeout``
         clamps to 1–600s; results over ~64KB are truncated with a marker.
 
         This is a per-server grant, deliberately not ambient authority over every configured server.
@@ -363,6 +365,12 @@ class PluginContext(PluginCapabilityCtxMixin, PluginIdleTaskCtxMixin):
                 f"server {server!r}. Add it to "
                 f"plugins.entries.{self.plugin_id}.mcp_allowlist in config.yaml "
                 f"to grant access (default is no MCP access)."
+            )
+        if not self._mcp_tool_visible(server, tool):
+            raise PermissionError(
+                f"Plugin {self.manifest.name!r} may not call MCP tool {tool!r} on "
+                f"server {server!r}: the connected server does not advertise it, or "
+                f"mcp_servers.{server}.tools.include/exclude hides it from the model."
             )
         try:
             timeout = float(timeout)
@@ -400,6 +408,37 @@ class PluginContext(PluginCapabilityCtxMixin, PluginIdleTaskCtxMixin):
         return {**envelope, "truncated": True} if truncated else envelope
 
     @staticmethod
+    def _mcp_tool_visible(server: str, tool: str) -> bool:
+        """The model's view of ``server``: ``tool`` must be a name its resolved connection
+        advertises (exact, case-sensitive) that passes the ``tools.include``/``exclude``
+        filter of the config that connection was registered with. A live connection uses its
+        own ``_tools``/``_config``; a lazy one its registered config and schema-cache entry.
+        Anything unresolvable (no connection, no cache entry, an error) -> hidden."""
+        try:
+            from tools.mcp.handlers import _make_tool_filter
+            from tools.mcp.models import _resolve_server_key, _store
+            from tools.mcp.schema import get_cached_entry, tools_from_cache_entry
+            with _store.lock:
+                key = _resolve_server_key(server)
+                live = _store.servers.get(key)
+                lazy_config = _store.lazy_configs.get(key)
+                fingerprint = _store.lazy_fingerprints.get(key)
+            config = getattr(live, "_config", None)
+            names = [getattr(t, "name", None) for t in getattr(live, "_tools", None) or ()]
+            if not names and lazy_config is not None and fingerprint:
+                entry = get_cached_entry(server, fingerprint)
+                config = lazy_config
+                names = [t.get("name") for t in tools_from_cache_entry(entry or {})
+                         if isinstance(t, dict)]
+            if not isinstance(config, dict) or not isinstance(tool, str) or tool not in names:
+                return False
+            return bool(_make_tool_filter(server, config)(tool))
+        except Exception as exc:
+            _facade().logger.warning("MCP tool filter for %s/%s failed (%s); refusing the call",
+                                     server, tool, exc)
+            return False
+
+    @staticmethod
     def _mcp_allowlist(plugin_id: str) -> list[str]:
         """Operator-granted MCP server allowlist; missing/unreadable -> [] (default-deny)."""
         try:
@@ -432,12 +471,41 @@ class PluginContext(PluginCapabilityCtxMixin, PluginIdleTaskCtxMixin):
     # manager's home, never the active profile's (#65593 constraint).
     def inject_message(
         self, content: str, role: str = "user", *, session_key: str | None = None,
-        origin: Mapping[str, Any] | None = None,
+        origin: Mapping[str, Any] | None = None, author: Mapping[str, Any] | None = None,
+        turn: Mapping[str, Any] | None = None,
     ) -> bool:
-        """Queue *content* for a session (``session_key``) or a chat in this plugin's own profile
-        (``origin``); ``True`` means a host accepted it. Contract: plugins_injection.py, plugin docs."""
+        """Inject a message into a CLI, Ink TUI/desktop, or messaging-gateway conversation.
+
+        CLI uses the attached REPL queues. Ink TUI and desktop use a separate injector
+        from the messaging gateway and queue onto the live session named by ``session_key``
+        (the durable key, not the ephemeral UI session id). ``origin`` (a
+        ``SessionSource.to_dict()``-shaped mapping: platform, chat_id, chat_type, thread_id,
+        user_id, ...) instead names a messaging chat: the gateway starts (or continues) that
+        chat's session in THIS plugin's own profile and runs a turn there; the plugin cannot
+        target another profile. Non-CLI injection needs ``session_key`` or ``origin`` plus
+        ``plugins.entries.<plugin_id>.allow_gateway_injection`` in the plugin's profile config.
+        ``author`` (``{"id": str, "name": str}``, exactly those keys) names the agent that wrote
+        *content* when the plugin relays another agent's words: the turn is recorded and shown as
+        that agent (``plugin:<plugin_id>/<id>``), never as the origin's human, while routing and
+        authorization stay on the origin. Messaging gateway only (CLI and TUI return ``False``),
+        ``role="user"`` only, and it needs ``plugins.entries.<plugin_id>.allow_injection_author``
+        on top of ``allow_gateway_injection``. Invalid values are refused, never cleaned up.
+        ``turn`` (``{"kind": "result"|"message", "ref": "hd-...", "agent_origin": bool}``, authored origin
+        turns only) asks the host to bind a read-only ``gateway.injected_turn`` context for that one turn; with
+        ``agent_origin: true`` the turn has no human (the origin carries no user) and is admitted only by the
+        profile's ``gateway.agent_origin`` grant. Needs ``plugins.entries.<plugin_id>.allow_injected_turn_context``.
+        ``True`` means a host accepted the request, not that the turn completed.
+        """
         from hermes_cli.plugins_injection import inject_plugin_message
-        return inject_plugin_message(self, content, role, session_key=session_key, origin=origin)
+        if author is None:
+            if turn is not None:
+                _facade().logger.warning("inject_message: turn requires author (plugin %s)", self.plugin_id)
+                return False
+            return inject_plugin_message(self, content, role, session_key=session_key, origin=origin)
+        if turn is None:
+            return inject_plugin_message(self, content, role, session_key=session_key, origin=origin, author=author)
+        return inject_plugin_message(self, content, role, session_key=session_key, origin=origin, author=author,
+                                     turn=turn)
 
     def session_cwd(self) -> str:
         """The calling session's recorded cwd, never the gateway's own (``plugin_session``)."""
@@ -524,6 +592,39 @@ class PluginContext(PluginCapabilityCtxMixin, PluginIdleTaskCtxMixin):
         except Exception:
             return False
         return (_facade()._plugin_settings_entry(cfg, self.plugin_id) or {}).get("allow_gateway_injection") is True
+
+    def _gateway_injection_author_allowed(self) -> bool:
+        """Return whether this plugin may name the author of its injected gateway turns:
+        ``allow_injection_author: true`` AND ``allow_gateway_injection: true`` in the plugin's own
+        profile config. Fail closed on any read error."""
+        try:
+            with _facade()._plugin_home_scope(self._manager.owner_home):
+                cfg = _facade().load_config_readonly() or {}
+        except Exception:
+            return False
+        entry = _facade()._plugin_settings_entry(cfg, self.plugin_id) or {}
+        return entry.get("allow_gateway_injection") is True and entry.get("allow_injection_author") is True
+
+    @property
+    def deferred(self):
+        """Deferred-action receipts for this plugin (``gateway.deferred``; off unless the profile enables it)."""
+        api = getattr(self, "_deferred_api", None)
+        if api is None:
+            from gateway.deferred import DeferredAPI
+            api = self._deferred_api = DeferredAPI(self.plugin_id, self._manager.owner_home)
+        return api
+
+    def _injected_turn_context_allowed(self) -> bool:
+        """``allow_injected_turn_context: true`` on top of the author switches, in the plugin's own profile
+        config. Fail closed on any read error."""
+        try:
+            with _facade()._plugin_home_scope(self._manager.owner_home):
+                cfg = _facade().load_config_readonly() or {}
+        except Exception:
+            return False
+        entry = _facade()._plugin_settings_entry(cfg, self.plugin_id) or {}
+        return (entry.get("allow_gateway_injection") is True and entry.get("allow_injection_author") is True
+                and entry.get("allow_injected_turn_context") is True)
 
     @_serialized_replacement
     def register_cli_command(
@@ -837,8 +938,14 @@ class PluginContext(PluginCapabilityCtxMixin, PluginIdleTaskCtxMixin):
                 _facade().logger.warning("Plugin '%s' locale file %s skipped: %s", self.manifest.name, file, exc)
         return handles
 
-    def register_hook(self, hook_name: str, callback: Callable, *, hold_stream: bool = False) -> PluginRegistration:
-        """Register a lifecycle hook callback (``PluginDispatchMixin.track_hook``)."""
+    def register_hook(
+        self, hook_name: str, callback: Callable, *, priority: int = 0, fail_closed_text: Optional[str] = None,
+        hold_stream: bool = False,
+    ) -> PluginRegistration:
+        """Register a lifecycle hook callback (``PluginDispatchMixin.track_hook``). Higher ``priority``
+        dispatches earlier; the default 0 keeps registration order (a final guard: < 0).
+        ``fail_closed_text``: chained hooks only, see ``plugins_dispatch._HOOK_CHAINED_HOOKS``."""
+        self._manager._set_hook_options(hook_name, callback, priority, fail_closed_text)
         return self._manager.track_hook(self, hook_name, callback, hold_stream=hold_stream)
 
     def register_middleware(self, kind: str, callback: Callable) -> PluginRegistration:

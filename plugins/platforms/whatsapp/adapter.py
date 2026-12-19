@@ -2,6 +2,8 @@
 client; messages are polled over a local HTTP API and responses are posted back through it."""
 
 import asyncio
+import contextvars
+import copy
 import logging
 import mimetypes
 import os
@@ -9,6 +11,8 @@ import platform
 import re
 import signal
 import subprocess
+import threading
+import time
 from contextlib import ExitStack, contextmanager, suppress
 from functools import wraps
 from pathlib import Path
@@ -32,6 +36,11 @@ def _wenv(name: str, default: str = "") -> str:
 
 logger = logging.getLogger(__name__)
 
+_MAX_PENDING_OBSERVER_EVENTS = 256
+_MAX_PENDING_OWN_EVENTS = 32  # outbound sends/edits and own mutations: separate, so they never crowd out inbound
+_OUTBOUND_OBSERVED_KINDS = {"send": "text", "send-media": "media", "send-poll": "poll"}
+_OUTBOUND_BODY_KEYS = {"send": "message", "send-media": "caption", "send-poll": "question"}
+_MAX_PENDING_HISTORY_EVENTS = 1000  # bridge sends at most 200 per poll, so the archiver backlog stays < 1200
 # Owner-typed inbound text is prefixed at MessageEvent construction so transcripts stay disambiguated before silent_ingest.
 _OWNER_REPLY_PREFIX = "[owner reply] "
 
@@ -655,7 +664,7 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
         super().__init__(config, Platform.WHATSAPP)
         if WhatsAppAdapter._DEFAULT_BRIDGE_DIR is None:
             from gateway.platforms.whatsapp_common import resolve_whatsapp_bridge_dir
-            WhatsAppAdapter._DEFAULT_BRIDGE_DIR = resolve_whatsapp_bridge_dir()
+            WhatsAppAdapter._DEFAULT_BRIDGE_DIR = resolve_whatsapp_bridge_dir(refresh=True)  # gateway start only
         bridge_dir = WhatsAppAdapter._DEFAULT_BRIDGE_DIR
         extra = config.extra
         from hermes_constants import get_hermes_home
@@ -685,6 +694,8 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
         _, raw_groups = self._select_allowlist(
             extra, ("group_allow_from", "groupAllowFrom"), ("WHATSAPP_GROUP_ALLOW_FROM", "WHATSAPP_GROUP_ALLOWED_USERS"), _wenv)
         self._group_allow_from = self._coerce_allow_list(raw_groups)
+        self._groups = extra.get("groups") if isinstance(extra.get("groups"), dict) else {}
+        self._owners = self._coerce_allow_list(extra.get("owners"))
         rr = extra.get("send_read_receipts", False)
         self._send_read_receipts = rr if isinstance(rr, bool) else str(rr or "").strip().lower() in {"1", "true", "yes", "on"}
         self._mention_patterns = self._compile_mention_patterns()
@@ -788,7 +799,8 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
         return bool(recorded) and recorded == _bridge_config_fingerprint(self._bridge_env(), self._bridge_package_hash())
 
     async def _reuse_running_bridge(self, bridge_path: Path) -> bool:
-        """Adopt a connected bridge serving the on-disk bridge.js + the spawn config it was launched with; else say why it restarts."""
+        """Adopt a connected bridge serving the on-disk bridge.js (and, for a HERMES_HOME copy, the same release tree)
+        + the spawn config it was launched with; else say why it restarts."""
         import aiohttp
         self._foreign_bridge_session = None
         self._bridge_probe_timed_out = False
@@ -817,8 +829,12 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
                 print(f"[{self.name}] Bridge found but not connected (status: {bridge_status}), restarting")
                 return False
             running_hash, disk_hash = data.get("scriptHash", ""), _bridge_source_hash(bridge_path)
+            # A copy's marker covers every bridge file (bridge_helpers.js, ...), not only bridge.js.
+            from gateway.platforms.whatsapp_common import whatsapp_bridge_marker_hash
+            running_tree, disk_tree = data.get("treeHash", ""), whatsapp_bridge_marker_hash(bridge_path.parent)
+            tree_ok = not disk_tree or running_tree == disk_tree
             receipts_match = bool(data.get("sendReadReceipts", False)) == self._send_read_receipts
-            if running_hash and disk_hash and running_hash == disk_hash and receipts_match and self._adopted_config_matches():
+            if running_hash and disk_hash and running_hash == disk_hash and tree_ok and receipts_match and self._adopted_config_matches():
                 print(f"[{self.name}] Using existing bridge (status: {bridge_status}, uptime: {_fmt_uptime(data.get('uptime')) or 'unknown'})")
                 self._apply_session_health(data.get("decrypt"))  # before _mark_connected: it publishes a desync as degraded
                 self._mark_connected()
@@ -827,6 +843,8 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
                 return True
             if running_hash != disk_hash or not (running_hash and disk_hash):
                 stale_reason = f"running={running_hash or 'unversioned'}, disk={disk_hash}"
+            elif not tree_ok:
+                stale_reason = f"tree running={running_tree or 'unversioned'}, disk={disk_tree}"
             elif not receipts_match:
                 stale_reason = "send_read_receipts config changed"
             else:
@@ -1211,12 +1229,19 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
         """POST to the bridge; 200 → SendResult(messageId, raw_response), else the error text."""
         try:
             async with self._bridge_req("post", path, timeout, json=payload) as resp:
-                if resp.status == 200:
-                    data = await resp.json()
-                    return SendResult(success=True, message_id=data.get("messageId"), raw_response=data)
-                return SendResult(success=False, error=await resp.text())
+                if resp.status != 200:
+                    return SendResult(success=False, error=await resp.text())
+                data = await resp.json()
         except Exception as e:
             return SendResult(success=False, error=str(e))
+        if not isinstance(data, dict):
+            data = {}
+        if path in _OUTBOUND_OBSERVED_KINDS:
+            ids = data.get("messageIds") if isinstance(data.get("messageIds"), list) else [data.get("messageId")]
+            with suppress(Exception):  # observing a send never changes its result
+                self._fire_outbound_observers(payload.get("chatId"), _OUTBOUND_OBSERVED_KINDS[path], ids,
+                                              payload.get(_OUTBOUND_BODY_KEYS[path]))
+        return SendResult(success=True, message_id=data.get("messageId"), raw_response=data)
 
     @_needs_bridge
     async def send(self, chat_id: str, content: str, reply_to: Optional[str] = None, metadata: Optional[dict[str, Any]] = None) -> SendResult:
@@ -1247,11 +1272,20 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
 
     @_needs_bridge
     async def edit_message(self, chat_id: str, message_id: str, content: str, *, finalize: bool = False) -> SendResult:
+        jid = to_whatsapp_jid(chat_id)
         try:
-            async with self._bridge_req("post", "edit", 15, json={"chatId": to_whatsapp_jid(chat_id), "messageId": message_id, "message": content}) as resp:
-                return SendResult(success=True, message_id=message_id) if resp.status == 200 else SendResult(success=False, error=await resp.text())
+            async with self._bridge_req("post", "edit", 15, json={"chatId": jid, "messageId": message_id, "message": content}) as resp:
+                if resp.status != 200:
+                    return SendResult(success=False, error=await resp.text())
+                data = await resp.json()
         except Exception as e:
             return SendResult(success=False, error=str(e))
+        if finalize:  # streaming edits are observed once, at their final text
+            # messageIds: spill chunks the bridge sent as new messages; the edited one is targetMessageId.
+            spill = data.get("messageIds") if isinstance(data, dict) and isinstance(data.get("messageIds"), list) else []
+            with suppress(Exception):
+                self._fire_outbound_observers(jid, "edit", spill, content, target_message_id=message_id)
+        return SendResult(success=True, message_id=message_id)
 
     @_needs_bridge
     async def _send_media_to_bridge(self, chat_id: str, file_path: str, media_type: str, caption: Optional[str] = None, file_name: Optional[str] = None) -> SendResult:
@@ -1275,6 +1309,20 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
         payload: dict[str, Any] = {"chatId": to_whatsapp_jid(chat_id), "question": question, "options": list(options or []), "selectableCount": selectable_count}
         return await self._post_bridge_message("send-poll", payload, timeout=30)
 
+    def _await_poll_votes(self, message_id: Any) -> None:
+        """Remember a poll whose votes are answers the core waits for (the newest 64, this process only): votes on any
+        other poll this account sent, e.g. a tool-sent group poll, start no turn (``_vote_on_awaited_poll``)."""
+        poll_id = str(message_id or "").strip()
+        if not poll_id:
+            return
+        awaited = getattr(self, "_awaited_poll_ids", None)
+        if awaited is None:
+            awaited = self._awaited_poll_ids = {}
+        awaited.pop(poll_id, None)
+        awaited[poll_id] = None
+        while len(awaited) > 64:
+            awaited.pop(next(iter(awaited)))
+
     async def send_clarify(self, chat_id: str, question: str, choices: Optional[list], clarify_id: str, session_key: str,
                            metadata: Optional[dict[str, Any]] = None) -> SendResult:
         """Multiple-choice clarify as a native poll (the pick arrives as message text for the normal intercept); else text prompt."""
@@ -1282,6 +1330,7 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
         if 2 <= len(clean_choices) <= 12:
             result = await self.send_poll(chat_id, str(question or "").strip(), clean_choices, selectable_count=1)
             if result.success:
+                self._await_poll_votes(result.message_id)
                 return result
             logger.warning("[%s] Native WhatsApp clarify poll failed; falling back to text: %s", self.name, result.error)
         return await super().send_clarify(chat_id=chat_id, question=question, choices=choices, clarify_id=clarify_id, session_key=session_key, metadata=metadata)
@@ -1356,7 +1405,7 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
             if not self._http_session or await self._report_bridge_exit():
                 break
             try:
-                async with self._bridge_req("get", "messages", 30) as resp:
+                async with self._bridge_req("get", self._messages_path(), 30) as resp:
                     if resp.status == 200:
                         batch = await resp.json()
                         # Every poll carries the current decrypt health: apply it before any handler can raise.
@@ -1541,6 +1590,102 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
             print(f"[{self.name}] Attached quoted-reply media: {path}", flush=True)
         return accepted
 
+    @staticmethod
+    def _transport_observers_subscribed() -> bool:
+        try:
+            from hermes_cli.lifecycle import has_hook
+            return has_hook("whatsapp_transport_event")
+        except Exception:  # health: allow BLE001 -- observer discovery must never block intake
+            logger.debug("whatsapp_transport_event discovery failed", exc_info=True)
+            return False
+
+    async def _fire_transport_observers(self, data: dict[str, Any]) -> None:
+        """``whatsapp_transport_event`` for a group message before any gating; observer errors never escape."""
+        if data.get("isGroup") is not True or self._is_broadcast_chat(str(data.get("chatId") or "")):
+            return
+        if not self._transport_observers_subscribed():
+            return
+        if data.get("observerOnly"):
+            # Own edit/revoke: only under event_kind, and without messageId, so an observer that reads every
+            # event as a group message (whatsapp-archive 0.2.0 keys rows by messageId) records nothing.
+            raw = {k: v for k, v in copy.deepcopy(data).items() if k != "messageId"}
+            self._spawn_own_observers(raw, event_kind="own_mutation")
+            return
+        if data.get("upsertType") == "history":
+            self._history_queue().put_nowait(copy.deepcopy(data))  # bounded by _messages_path's opt-in
+            return
+        self._spawn_transport_observers(copy.deepcopy(data))
+
+    def _spawn_own_observers(self, raw: dict[str, Any], **hook_kwargs: Any) -> None:
+        """Own-message events (outbound sends/edits, own mutations) use their own small backlog, so a burst
+        of them can never crowd inbound group messages out of the observer cap."""
+        pending = self.__dict__.setdefault("_own_observer_tasks", set())
+        if len(pending) >= _MAX_PENDING_OWN_EVENTS:
+            logger.debug("[%s] own-message observer backlog full; event not observed", self.name)
+            return
+        self._start_observer_task(pending, raw, hook_kwargs)
+
+    def _spawn_transport_observers(self, raw: dict[str, Any]) -> None:
+        pending = self.__dict__.setdefault("_observer_tasks", set())
+        if len(pending) >= _MAX_PENDING_OBSERVER_EVENTS:
+            logger.warning("[%s] whatsapp_transport_event backlog full; event not observed", self.name)
+            return
+        self._start_observer_task(pending, raw, {})
+
+    def _start_observer_task(self, pending: set, raw: dict[str, Any], hook_kwargs: dict[str, Any]) -> None:
+        # Off the poll loop: a slow archive must never delay intake. invoke_hook bounds each callback
+        # with plugins.hook_callback_timeout; plugins dedupe by messageId (ordering is not guaranteed).
+        task = asyncio.create_task(self._run_transport_observers(raw, **hook_kwargs))
+        pending.add(task)
+        task.add_done_callback(pending.discard)
+
+    def _fire_outbound_observers(self, chat_id: Any, kind: str, message_ids: list, body: Any, *,
+                                 target_message_id: Optional[str] = None) -> None:
+        """Observer-only ``whatsapp_transport_event`` for this account's own successful group send or edit.
+        ``direction="outbound"`` is a hook keyword, so bridge JSON can never forge one; never routed."""
+        chat_id = str(chat_id or "")
+        if not chat_id.endswith("@g.us") or not self._transport_observers_subscribed():
+            return
+        raw: dict[str, Any] = {
+            "chatId": chat_id, "isGroup": True, "fromMe": True, "kind": kind,
+            "messageIds": [str(i) for i in message_ids or () if i], "body": str(body or ""),
+            "timestamp": int(time.time()),  # seconds, like bridge events
+        }
+        if target_message_id:
+            raw["targetMessageId"] = str(target_message_id)
+        self._spawn_own_observers(raw, direction="outbound")
+
+    def _history_queue(self) -> asyncio.Queue:
+        """History events for one ordered background archiver, so a large sync never stalls live polling."""
+        queue = self.__dict__.get("_history_events")
+        if queue is None:
+            queue = self.__dict__["_history_events"] = asyncio.Queue()
+            self.__dict__["_history_worker"] = asyncio.create_task(self._archive_history())
+        return queue
+
+    async def _archive_history(self) -> None:
+        queue = self._history_queue()
+        while True:
+            raw = await queue.get()
+            try:
+                await self._run_transport_observers(raw)
+            finally:
+                queue.task_done()
+
+    def _messages_path(self) -> str:
+        """Opt in to bridge history only while the archiver has room; otherwise the bridge keeps it queued."""
+        if not self._transport_observers_subscribed():
+            return "messages"
+        queue = self.__dict__.get("_history_events")
+        return "messages?history=1" if queue is None or queue.qsize() < _MAX_PENDING_HISTORY_EVENTS else "messages"
+
+    async def _run_transport_observers(self, raw: dict[str, Any], **hook_kwargs: Any) -> None:
+        try:
+            from hermes_cli.plugins import invoke_hook
+            await asyncio.to_thread(invoke_hook, "whatsapp_transport_event", raw_message=raw, platform="whatsapp", **hook_kwargs)
+        except Exception:  # health: allow BLE001 -- observer-only hook: errors never escape into intake
+            logger.debug("[%s] whatsapp_transport_event dispatch error", self.name, exc_info=True)
+
     async def _spoken_mention_clips(self, data: dict[str, Any]) -> list[str]:
         """A captionless group voice note (``ptt``) that only a wake word could admit: transcribe it
         and match ``mention_patterns`` (opt-in ``voice_mention_patterns``, #102330)."""
@@ -1561,6 +1706,7 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
     async def _build_message_event(self, data: dict[str, Any]) -> Optional[MessageEvent]:
         """Build a MessageEvent from bridge message data, downloading images to cache."""
         try:
+            await self._fire_transport_observers(data)
             clips: list[str] = []
             if not self._should_process_message(data) and not (clips := await self._spoken_mention_clips(data)):
                 return None
@@ -1568,6 +1714,7 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
             source = self.build_source(chat_id=data.get("chatId", ""), chat_name=data.get("chatName"), chat_type="group" if data.get("isGroup", False) else "dm",
                                        user_id=data.get("senderId"), user_name=data.get("senderName"),
                                        message_id=data.get("messageId"))
+            self.annotate_group_trust(source)
             cached_urls, media_types = (clips, [data.get("mime") or "audio/ogg"] * len(clips)) if clips else (
                 await self._collect_bridge_media(data, msg_type))
             body = data.get("body", "")
@@ -1630,13 +1777,63 @@ def _normalize_outbound_mentions(mentions: list[str] | None) -> list[str]:
     return list(dict.fromkeys(jid for m in mentions or () if (jid := normalize_whatsapp_mention_jid(m))))
 
 
+def _bridge_message_ids(data: Any) -> list[str]:
+    """Every message ID a bridge send reply names (``messageIds`` for a split send, else ``messageId``)."""
+    if not isinstance(data, dict):
+        return []
+    ids = data.get("messageIds") if isinstance(data.get("messageIds"), list) else [data.get("messageId")]
+    return [str(i) for i in ids if i]
+
+
+def _observe_standalone_outbound(chat_id: str, events: list[tuple[str, list[str], Any]]) -> None:
+    """The adapter's ``direction="outbound"`` event (#37) for sends that went out without the live adapter
+    (cron's standalone lane, ``send_message`` from a worker), so an archive keeps the agent's own group
+    messages from every lane. Fire-and-forget on a daemon thread in the sender's context (profile home and
+    secret scope): the send never waits on an observer, so a slow archive can't turn a delivered message
+    into a timeout or a resend. Observing never changes the send result."""
+    if not chat_id.endswith("@g.us") or not events:
+        return
+    try:
+        from hermes_cli.lifecycle import has_hook
+        if not has_hook("whatsapp_transport_event"):
+            return
+    except Exception:  # health: allow BLE001 -- observer discovery must never affect a send
+        logger.debug("whatsapp_transport_event discovery failed", exc_info=True)
+        return
+
+    def _dispatch() -> None:
+        from hermes_cli.plugins import invoke_hook
+        for kind, message_ids, body in events:
+            raw = {"chatId": chat_id, "isGroup": True, "fromMe": True, "kind": kind,
+                   "messageIds": list(message_ids), "body": str(body or ""), "timestamp": int(time.time())}
+            try:
+                invoke_hook("whatsapp_transport_event", raw_message=raw, platform="whatsapp", direction="outbound")
+            except Exception:  # health: allow BLE001 -- observer-only hook: errors never reach the send result
+                logger.debug("standalone whatsapp_transport_event dispatch error", exc_info=True)
+
+    try:
+        threading.Thread(target=contextvars.copy_context().run, args=(_dispatch,), daemon=True,
+                         name="whatsapp-outbound-observer").start()
+    except Exception:  # health: allow BLE001 -- e.g. interpreter shutdown: the send result stands
+        logger.debug("standalone whatsapp_transport_event thread start failed", exc_info=True)
+
+
 async def _standalone_send(pconfig, chat_id, message, *, thread_id=None, media_files=None, force_document=False,
                            caption=None, mentions=None):
-    """Out-of-process delivery via the bridge HTTP API (standalone_sender_fn: cron apart from the gateway); ``caption`` rides on the media bubble."""
+    """Out-of-process delivery via the bridge HTTP API (standalone_sender_fn: cron apart from the gateway); ``caption`` rides on the media bubble.
+    The result carries ``message_ids`` (every message put on screen, also on a later failure), and each successful
+    group post fires the outbound observer event, as the live adapter does."""
     try:
         import aiohttp
     except ImportError:
         return send_error("aiohttp not installed. Run: pip install aiohttp")
+    sent_ids: list[str] = []  # kept even when a later post fails: those messages are already on screen
+    observed: list[tuple[str, list[str], Any]] = []
+
+    def _result(base: dict) -> dict:
+        return {**base, "message_ids": list(sent_ids)} if sent_ids else base
+
+    normalized_chat_id = ""
     try:
         from hermes_constants import get_hermes_home
         from .bridge_ownership import standalone_bridge_port
@@ -1692,19 +1889,24 @@ async def _standalone_send(pconfig, chat_id, message, *, thread_id=None, media_f
                         "restart it from the same Hermes version.")}
 
             async def _post(path, payload, total, error_label=None):
-                """``(messageId, None)`` on 200, else ``(None, error_dict)`` (body read only when labelled)."""
+                """``(messageId, None)`` on 200, else ``(None, error_dict)`` (body read only when labelled).
+                A 200 records the IDs it names, with the posted text, for the result and the outbound event."""
                 url = f"{bridge_url}/{path}"
                 async with session.post(url, json=payload, headers=_bridge_auth_headers(bridge_token),
                                         timeout=aiohttp.ClientTimeout(total=total)) as resp:
                     if resp.status == 200:
-                        return (await resp.json()).get("messageId"), None
+                        data = await resp.json()
+                        if ids := _bridge_message_ids(data):
+                            sent_ids.extend(ids)
+                            observed.append((_OUTBOUND_OBSERVED_KINDS[path], ids, payload.get(_OUTBOUND_BODY_KEYS[path])))
+                        return (data.get("messageId") if isinstance(data, dict) else None), None
                     return None, {} if error_label is None else send_error(f"WhatsApp {error_label} error ({resp.status}): {await resp.text()}")
             # 1) Text first (skipped when media-only or when the text rides as the caption).
             if (message or "").strip() and not media_caption:
                 payload = _mention_first_payload({"chatId": normalized_chat_id, "message": message})
                 last_message_id, err = await _post("send", payload, 30, "bridge")
                 if err:
-                    return err
+                    return _result(err)
             # 2) Each media file as a native attachment (mediaType picks the WhatsApp kind).
             for media_path, is_voice in media:
                 if not os.path.exists(media_path):
@@ -1715,18 +1917,20 @@ async def _standalone_send(pconfig, chat_id, message, *, thread_id=None, media_f
                             await _post("send", payload, 30)
                         except Exception:
                             logger.warning("WhatsApp caption-fallback send failed for missing media")
-                    return send_error(f"WhatsApp media file not found: {media_path}")
+                    return _result(send_error(f"WhatsApp media file not found: {media_path}"))
                 media_type = _bridge_media_type(media_path, is_voice, force_document)
                 payload: dict[str, Any] = {"chatId": normalized_chat_id, "filePath": media_path, "mediaType": media_type}
                 payload.update({k: v for k, v in (("fileName", os.path.basename(media_path) if media_type == "document" else None), ("caption", media_caption)) if v})
                 payload = _mention_first_payload(payload)
                 mid, err = await _post("send-media", payload, 120, "media")
                 if err:
-                    return err
+                    return _result(err)
                 last_message_id = mid or last_message_id
-        return {"success": True, "platform": "whatsapp", "chat_id": normalized_chat_id, "message_id": last_message_id}
+        return _result({"success": True, "platform": "whatsapp", "chat_id": normalized_chat_id, "message_id": last_message_id})
     except Exception as e:
-        return send_error(f"WhatsApp send failed: {e}")
+        return _result(send_error(f"WhatsApp send failed: {e}"))
+    finally:
+        _observe_standalone_outbound(normalized_chat_id, observed)
 
 
 def interactive_setup() -> None:
