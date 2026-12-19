@@ -117,6 +117,7 @@ class GatewayChatView:
         self.completions = {}
         # ``gateway_replay_gap``: admission -> the reply segment shown when a gap cut it; own unsettled turns.
         self.cut, self.mine, self.gaps, self._attaching = {}, {}, 0, asyncio.Lock()
+        self.submitting = False
         self.changed = asyncio.Event()
         self.failure = None
         # Set once with ``failure``: the interactive composer races its line read against it so a
@@ -365,11 +366,14 @@ class GatewayChatView:
     async def submit(self, text):
         self.mutations.retire(self.session_id)
         sid, gaps = self.session_id, self.gaps
+        self.submitting = True  # fork: until the owner answers, this run may or may not be admitted
         receipt = await self.client.rpc("prompt.submit", session_id=self.session_id,
-                                        input_id=uuid.uuid4().hex, text=text,
+                                        input_id=_submission_id(), text=text,
+                                        **_launch_turn_author(),
                                         **({"finite": True} if self.finite else cli_reply_surface(self.client)),
                                         **({"unattended": True} if self.finite and self.unattended else {}),
                                         **({"hermes_launched": True} if self.finite and launched_by_hermes_turn() else {}))
+        self.submitting = False
         if (receipt or {}).get("voice_stopped") is True:
             # TUI-26: a bare stop phrase typed into this LOCAL session's voice chat (another viewer
             # turned it on) ended the chat on the owner; nothing was admitted and no turn follows.
@@ -380,7 +384,11 @@ class GatewayChatView:
         admission = (receipt or {}).get("admission_id")
         if admission and admission not in self.completions and self.session_id == sid:
             self.mine[admission] = None
-            if self.gaps != gaps:  # a re-attach left after this submit: its snapshot covers it
+            # Fork (launch adapter): a repeated request identity (HERMES_CHAT_RUN_ID) answers with the
+            # admission it already made; once that is past ``queued`` its events may be gone, so settle
+            # it from its receipt like a re-attach would, never by waiting on a stream that won't come.
+            replayed = (receipt or {}).get("status") not in (None, "queued")
+            if self.gaps != gaps or replayed:  # a re-attach left after this submit: its snapshot covers it
                 async with self._attaching:
                     if admission not in self.cut and not self.failure:
                         await self._recover(admission, sid)
@@ -750,3 +758,47 @@ def resume_footer(session_id):
     profile = get_active_profile_name()
     flag = "" if profile in ("default", "custom") else f" -p {profile}"
     return f"\n{t('cli.session.exit_resume_hint')}\n  hermes --resume {session_id}{flag}"
+
+
+# Fork (launch adapter): a spawner's per-run inputs, read once per process and consumed.
+_LAUNCH_INPUTS: dict = {}
+
+
+def _launch_turn_author() -> dict:
+    """``{"turn_author": ...}`` when the spawner set HERMES_TURN_AUTHOR (a dispatcher naming who wrote
+    this run's prompt), else ``{}``. It travels as turn data; the gateway parses it as a client-supplied
+    author, which can never claim ``verified``. Consumed: nothing this process starts inherits it."""
+    import os
+    if "author" not in _LAUNCH_INPUTS:
+        raw = os.environ.pop("HERMES_TURN_AUTHOR", None)
+        author = None
+        if raw:
+            from agent.turn_author import parse_turn_author
+            author = parse_turn_author(raw)
+        _LAUNCH_INPUTS["author"] = author
+    author = _LAUNCH_INPUTS["author"]
+    return {"turn_author": author} if author else {}
+
+
+def spawner_run():
+    """HERMES_CHAT_RUN_ID: a spawner's id for this one logical run (read once, then cleared from the env so a
+    tool's subprocess never inherits it), else None."""
+    import os
+    if "run" not in _LAUNCH_INPUTS:
+        _LAUNCH_INPUTS["run"] = os.environ.pop("HERMES_CHAT_RUN_ID", None) or None
+    return _LAUNCH_INPUTS["run"]
+
+
+def run_request_id(part: str) -> str:
+    """A request identity for this run. HERMES_CHAT_RUN_ID (a spawner's stable id for one logical run)
+    names the run's create (``part="create"``) and its first submit (``"submit"``), so a retried run is
+    the same session and the same admission, never a second turn; anything else gets a fresh id."""
+    run = spawner_run()
+    if run and part not in _LAUNCH_INPUTS:
+        _LAUNCH_INPUTS[part] = True
+        return f"{run}-{part}"
+    return uuid.uuid4().hex
+
+
+def _submission_id() -> str:
+    return run_request_id("submit")

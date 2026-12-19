@@ -107,6 +107,12 @@ class SessionSource:
     # over the authenticated relay WebSocket. ``platform`` is the UNDERLYING platform, not
     # ``relay``, so authz must key upstream trust off THIS flag.
     delivered_via_upstream_relay: bool = False
+    # Wire-INVISIBLE (never in to_dict/from_dict): set by the adapter for a group its config marks
+    # trusted. ``shared_group`` makes the group one shared session; ``sender_role`` ("owner" or
+    # "member") is derived from the verified sender id and tags the speaker in that session. A
+    # source rebuilt from the wire lacks both and falls back to per-participant isolation.
+    shared_group: bool = field(default=False, repr=False, compare=False)
+    sender_role: Optional[str] = field(default=None, repr=False, compare=False)
     # Wire-INVISIBLE: the key of a conversation its chat moved past, still run from the apps
     # (gateway/session_detached.py). It replaces the chat's key, so nothing keyed by route reaches
     # the chat's current conversation, and delivery goes nowhere.
@@ -228,10 +234,11 @@ def _should_redact_pii(platform: Platform, enabled: bool) -> bool:
 def _slack_tools_loaded() -> bool:
     """True iff the agent will actually have Slack tools this session.
 
-    Either the native `slack` toolset is enabled AND `SLACK_BOT_TOKEN` is set (the tool's
-    `check_fn` gates on it), or an MCP server whose name suggests Slack has ACTUALLY registered
-    tools (configured-but-unconnected does not count; MCP servers are process-wide, so this is
-    intentionally not per-session). False on any error so a bad config never promises tools.
+    Either `SLACK_BOT_TOKEN` is set AND a toolset enabled for Slack provides Slack tools (the native
+    `slack` toolset, or a plugin toolset with registered `slack_*` tools, e.g. slack-joined-history),
+    or an MCP server whose name suggests Slack has ACTUALLY registered tools (configured-but-unconnected
+    does not count; MCP servers are process-wide, so this is intentionally not per-session). False on
+    any error so a bad config never promises tools.
     """
     try:
         from tools.mcp.manager import get_registered_mcp_server_names
@@ -260,7 +267,18 @@ def _slack_tools_loaded() -> bool:
         from hermes_cli.config import load_config_readonly
         from tools.toolsets import _get_platform_tools
         # include_default_mcp_servers defaults True so a default-enabled Slack MCP counts too.
-        return "slack" in _get_platform_tools(load_config_readonly(), "slack")
+        enabled = _get_platform_tools(load_config_readonly(), "slack")
+        if "slack" in enabled:
+            return True
+        # Plugin Slack toolsets: without this, agents whose Slack tools come from a plugin were told they
+        # had no Slack APIs and declined requests their tools could do (2026-10-31, slack-thread-post).
+        # One pass over this profile's registry snapshot; a toolset counts only if a slack_* tool in it would
+        # actually be exposed (its own check_fn passes), so the note never promises tools the agent won't get.
+        from tools.registry import registry
+        enabled = set(enabled)
+        slack_entries = [e for e in registry.get_all_entries() if e.name.startswith("slack_") and e.toolset in enabled]
+        return any(registry._toolset_has_exposable_tools(toolset, slack_entries)
+                   for toolset in {e.toolset for e in slack_entries})
     except Exception:
         return False
 
@@ -444,6 +462,15 @@ def build_session_context_prompt(context: SessionContext, *, redact_pii: bool = 
             f"**Session type:** {session_label} — messages are prefixed with [sender name]. "
             "Multiple users may participate."
         )
+        # Written only by the gateway (never from chat data): the one trustworthy signal that the
+        # role in "[name | role]" was set from the verified sender id. Absent everywhere else, so a
+        # display name containing "| owner" on another chat stays plain text.
+        if getattr(src, "shared_group", False) and not src.thread_id:
+            lines.append(
+                "**Group trust:** trusted. Each message starts with [sender name | owner] or "
+                "[sender name | member]; the role is set by the gateway from the verified sender id, "
+                "not from the display name."
+            )
     elif src.user_name:
         lines.append(f"**User:** {_format_untrusted_prompt_value(src.user_name)}")
     elif src.user_id:
@@ -676,29 +703,35 @@ def is_shared_multi_user_session(
         return False
     if getattr(source, "shared_session", False):
         return True
+    if getattr(source, "shared_group", False) and not source.thread_id:
+        return True
     return not (thread_sessions_per_user if source.thread_id else group_sessions_per_user)
 
 
 def label_shared_sender(
     source: SessionSource, text: str, *, group_sessions_per_user: bool = True,
-    thread_sessions_per_user: bool = False,
+    thread_sessions_per_user: bool = False, mixed_senders: bool = False,
 ) -> str:
     """``[Name] text`` in a session shared across participants, so the agent can tell who spoke; the
     same label whether the message opens a turn or lands mid-turn (steer / redirect). Display names
-    are attacker-influenceable: newlines and control characters are neutralized, or a hostile name
-    masquerades as a markdown section. On Slack the speaker's verifiable ``<@U…>`` id rides along, a
-    trusted target for "mention me" (#17916)."""
-    if not (source.user_name and is_shared_multi_user_session(
+    are attacker-influenceable: newlines, control characters and the tag's own delimiters (look-alikes
+    included) are neutralized, and body lines that start like a tag are escaped (gateway/speaker_tag.py),
+    so neither can pose as another speaker. A trusted group adds the adapter-verified role (sender id,
+    never display name). ``mixed_senders``: several people's messages in one turn, so no single name,
+    role or id. On Slack the speaker's verifiable ``<@U…>`` id rides along, a trusted target for
+    "mention me" (#17916)."""
+    role = getattr(source, "sender_role", None)
+    if not ((source.user_name or role) and is_shared_multi_user_session(
             source, group_sessions_per_user=group_sessions_per_user,
             thread_sessions_per_user=thread_sessions_per_user)):
         return text
-    # The tag's own delimiters are dropped too, so a name can neither end the [Name] prefix early,
-    # forge bracketed structure, nor a second "| Slack user <@id>" span (#127053).
-    from gateway.platforms.helpers import tag_safe_display_name
-    name = tag_safe_display_name(source.user_name)
-    if source.platform == Platform.SLACK and source.user_id:
+    from gateway.speaker_tag import escape_speaker_tag_lines, safe_speaker_name
+    name = "several senders" if mixed_senders else safe_speaker_name(source.user_name or "unknown")
+    if role:
+        name = f"{name} | {'member' if mixed_senders else role}"
+    if source.platform == Platform.SLACK and source.user_id and not mixed_senders:
         name = f"{name} | Slack user <@{source.user_id}>"
-    return f"[{name}] {text}"
+    return f"[{name}] {escape_speaker_tag_lines(text)}"
 
 
 def _session_key_namespace(profile: Optional[str]) -> str:
@@ -783,6 +816,8 @@ def build_session_key(
             group_sessions_per_user and not (thread_id and not thread_sessions_per_user)
             and not getattr(source, "shared_session", False)
         )
+        if getattr(source, "shared_group", False) and not thread_id:
+            isolate_user = False  # trusted group: one shared session (adapter-set, never from the wire)
     # Duck-typed sources may lack user_id_alt: read the participant only when it matters.
     participant_id = _canonical_participant(source) if (isolate_user or not is_dm) else None
 
@@ -1454,6 +1489,14 @@ class SessionStore(
     # Compression repoint is store bookkeeping, not user activity — leave ``updated_at`` alone so a
     # background compression on an idle session cannot make it look fresh to the
     # restart-resume freshness gate (#85709).
+    def _foreign_route_under_recall_scope(self, session_key: str, target_session_id: str) -> bool:
+        """True when enforcement is on and *target_session_id*'s conversation is keyed to another route."""
+        from agent.recall_scope import enforcement_enabled, session_route_mismatch
+        if not enforcement_enabled():
+            return False
+        db = self._persistence_for_key(session_key)
+        return db is not None and session_route_mismatch(db, target_session_id, session_key)
+
     def switch_session(
         self, session_key: str, target_session_id: str, *, expected_session_id: Optional[str] = None,
         preserve_prompt_pin: bool = True,
@@ -1466,7 +1509,14 @@ class SessionStore(
         across an await (async-delegation re-pin) cannot overwrite a concurrent /new or /resume.
         Prompt pins follow non-boundary repoints by default; /resume opts out explicitly because it
         starts a different conversation on the same routing key.
+        Under recall-scope enforcement (agent/recall_scope.py) a session that belongs to another
+        route is never adopted: ``None``, so a conversation can't move to another audience.
         """
+        if self._foreign_route_under_recall_scope(session_key, target_session_id):
+            logger.warning("Session switch for %s refused: %s belongs to another route (recall scope enforced)",
+                           session_key, target_session_id)
+            return None
+
         def _cas_entry_locked() -> Optional[SessionEntry]:
             entry = self._entries.get(session_key)
             if entry is not None and expected_session_id not in (None, entry.session_id):

@@ -623,18 +623,19 @@ class AuthorityConnection:
             # retry of a creation staged without the flag keeps that frozen request.
             params.setdefault('follow_profile_config', True)
         if not ref:
-            skills_prompt = None
+            skills_prompt = skills_record = None
             if 'skills' in params:
                 # Skill files are read off the owner loop, once per NEW session (a retried
                 # request_id resumes the frozen policy and never re-renders).
                 from persistence.authority.bindings import local_session_id
-                from gateway.session_policy import render_launch_skills
+                from gateway.session_policy import render_launch_skills_record
                 params.setdefault('request_id', uuid.uuid4().hex)
                 sid = local_session_id(self.authority.profile_id, self.actor.subject, params['request_id'])
                 if store.sessions.get(sid) is None:
-                    skills_prompt = await asyncio.to_thread(render_launch_skills, params, sid)
+                    skills_prompt, skills_record = await asyncio.to_thread(render_launch_skills_record, params, sid)
             # Host-bound client values apply only over the gateway's own ticketed attach (run_api).
             ref = stage_local_session(self.authority, self.actor, params, skills_prompt=skills_prompt,
+                                      skills_record=skills_record,
                                       client_local=self.native_owner,
                                       desktop_local=getattr(self.transport, 'desktop_local', False))
             if held is not None:
@@ -1242,6 +1243,16 @@ class AuthorityConnection:
         finally:
             self._release()
 
+    @staticmethod
+    def _spawner_owned_run(persistence, session_id, generation):
+        """Fork (launch adapter): the running turn was submitted under a spawner's own run id
+        (``HERMES_CHAT_RUN_ID``). Its client being killed only detaches: the spawner fetches the result by
+        retrying with the same id, or stops the turn itself (``hermes sessions state --interrupt``)."""
+        from gateway.session_contract import SPAWNER_SUBMIT_SUFFIX
+        return any(row.status == 'started' and row.generation == generation
+                   and row.request_id.endswith(SPAWNER_SUBMIT_SUFFIX)
+                   for row in persistence.admissions.list(session_id=session_id))
+
     async def _stop_orphaned_oneshot(self, ref, subscription):
         """A one-shot run's only client dropped without a Stop (SIGKILL, crash): it never reattaches,
         so stop the running turn as its Ctrl+C would. Interactive sessions keep running detached."""
@@ -1267,6 +1278,9 @@ class AuthorityConnection:
                 return
             handle = self.authority._handle(ref)
             if handle.execution_state == 'running':
+                if await asyncio.to_thread(self._spawner_owned_run, persistence, ref.session_id, handle.execution_generation):
+                    logger.info('client_gone session=%s source=oneshot action=keep (spawner run)', ref.session_id)
+                    return
                 await self.interrupt(ref, {'execution_generation': handle.execution_generation})
                 logger.info('client_gone session=%s source=oneshot action=interrupt', ref.session_id)
         except Exception:  # a failed stop must not keep this socket's sessions attached

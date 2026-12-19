@@ -211,7 +211,7 @@ class GatewaySessionStore:
         params = _creation_policy(launch or {})
         params["cwd"] = _launch_cwd()
         # Main's row label: ``cli``, ``oneshot`` for a finite -q/-Q run, or an explicit --source.
-        params["source"] = create_surface(session_source_for("cli"))
+        params.update(_source_fields(create_surface(session_source_for("cli"))))
         # Main's row stamp (run_agent._launch_cwd_for_session): this process's cwd (``-w`` never
         # chdirs, so the repo root), only for a CLI-family label on a local terminal backend.
         local = (os.getenv("TERMINAL_ENV") or "local").strip().lower() in ("", "local")
@@ -719,20 +719,64 @@ def session_store():
     return GatewaySessionStore()
 
 
-def create_titled_session(title):
+def inherited_origin():
+    """Fork (launch adapter): the provenance label of the turn this process runs under, when a turn's tool
+    started it (the gateway binds HERMES_SESSION_SOURCE in its tools' env), and only when it is a valid
+    provenance label (not a surface or platform name). A nested ``hermes chat`` from a request or tenant turn
+    then carries that origin, so source-keyed guards see it, as process ancestry did on r23."""
+    value = os.environ.get("HERMES_SESSION_SOURCE", "").strip()
+    if not value:
+        return None
+    from gateway.session_policy import validate_origin
+    try:
+        return validate_origin(value)
+    except Exception:
+        return None
+
+
+def _source_fields(label):
+    """Fork (launch adapter): ``source`` for a surface label; a provenance label (``--source
+    claude-handoff``) rides as the typed ``origin`` field on the default surface for this run. A surface label
+    keeps an inherited turn's origin (:func:`inherited_origin`)."""
+    from hermes_cli.gateway_chat import _SURFACE_LABELS
+    if label in _SURFACE_LABELS:
+        origin = inherited_origin()
+        return {"source": label, **({"origin": origin} if origin else {})}
+    from agent.session_source import ONESHOT_SOURCE
+    finite = os.environ.get("HERMES_SINGLE_QUERY_SESSION") == "1"
+    return {"source": ONESHOT_SOURCE if finite else "cli", "origin": label}
+
+
+def classic_launch_from_args(args):
+    """The launch flags of a parsed ``hermes chat`` as the store's ``launch`` mapping."""
+    keys = (*_LAUNCH_POLICY, "run_budget", "verbose")
+    return {key: getattr(args, key, None) for key in keys}
+
+
+def create_titled_session(title, launch=None, source=None):
     """``chat -c <title> --create-if-missing`` for the classic CLI: the gateway's ``session.create``
     with ``title`` (it resolves-or-creates under one owner lock), so this process writes no row.
     Main's ``_create_titled_session`` minted the id and wrote the row itself, with no cwd stamp
     (``row_cwd`` ""). Returns the id, or None when the gateway refused (the caller prints main's
-    "could not be created" copy)."""
-    params = _creation_policy({})
+    "could not be created" copy).
+
+    Fork (launch adapter): *launch* (``classic_launch_from_args``) creates the session with the run's
+    own flags (``-s``, ``-t``, ``--run-budget`` ...); without them the resume that follows refused every
+    launch flag as a change. A provenance *source* label rides as ``origin``."""
+    params = _creation_policy(launch or {})
     params["cwd"] = _launch_cwd()
     params["source"] = "cli"  # main's titled row is `cli` (hermes_cli.main._create_titled_session)
+    if source:
+        from agent.session_source import create_surface
+        params.update(_source_fields(create_surface(source)))
+    elif origin := inherited_origin():  # a nested client keeps the provenance of the turn that started it
+        params["origin"] = origin
     params["row_cwd"] = ""
     try:
         store = session_store()
         params.update(store.client_env())
-        snapshot = store.call("session.create", request_id=uuid.uuid4().hex, title=title, **params)
+        from hermes_cli.gateway_chat_view import run_request_id  # a retried run re-creates idempotently
+        snapshot = store.call("session.create", request_id=run_request_id("create"), title=title, **params)
     except GatewayClientError as exc:
         logger.warning("Failed to create titled session %r on the gateway: %s", title, exc)
         return None

@@ -58,6 +58,9 @@ class CanonicalCreateParams(ProfileParams):
     client_env: dict[str, str] | None = None
     # The creating client's self-declared label, echoed as ``session.info.client``; no policy reads it.
     client: CanonicalClientIdentity | None = None
+    # Fork (launch adapter): a caller's provenance label (``hermes chat --source <label>`` that is not a
+    # surface); validated and frozen by gateway.session_policy (``ORIGIN_PATTERN``, never a surface).
+    origin: str | None = None
 
 
 class CanonicalResumeParams(ProfileParams):
@@ -71,6 +74,9 @@ class CanonicalResumeParams(ProfileParams):
     editor: dict[str, JsonValue] | None = None
     # Re-supplies a launch-only key a restart revoked; never durable, must match the launch's.
     api_key: str | None = None
+    # Fork (launch adapter): the resuming client's provenance label (``--source``). Frozen as the policy's
+    # ``origin`` only when the resume adopts a pre-v0.23 session; refused when it differs from a frozen one.
+    origin: str | None = None
     defer_history: bool = False
     omit_messages: bool = False
     cols: int | None = None
@@ -135,6 +141,9 @@ class CanonicalSnapshotInfo(SessionInventoryFields):
     launch_request: dict[str, JsonValue] | None = None
     # ``session.info``'s ``client``: create and resume return the same projection.
     client: CanonicalClientLabel | None = None
+    # Fork (launch adapter): the caller's provenance label and what `-s` loaded ({loaded, missing}).
+    origin: str | None = None
+    launch_skills: dict[str, list[str]] | None = None
     reasoning_effort: str | None = None
     reasoning_effort_wire: str | None = None
     service_tier: str | None = None

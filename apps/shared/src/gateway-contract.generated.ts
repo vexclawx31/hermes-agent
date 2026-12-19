@@ -5250,6 +5250,8 @@ export interface CanonicalSessionInfo {
   edit_approval_policy?: 'ask' | 'workspace_session' | 'session' | null
   launch_request?: Record<string, unknown> | null
   client?: CanonicalClientLabel | null
+  origin?: string | null
+  launch_skills?: Record<string, string[]> | null
   reasoning_effort?: string | null
   reasoning_effort_wire?: string | null
   service_tier?: string | null
@@ -5604,6 +5606,7 @@ export interface CanonicalCreateParams {
   verbose?: boolean
   client_env?: Record<string, string> | null
   client?: CanonicalClientIdentity | null
+  origin?: string | null
 }
 export interface CanonicalSnapshot {
   session_id: string
@@ -5684,6 +5687,8 @@ export interface CanonicalSnapshotInfo {
   edit_approval_policy?: 'ask' | 'workspace_session' | 'session' | null
   launch_request?: Record<string, unknown> | null
   client?: CanonicalClientLabel | null
+  origin?: string | null
+  launch_skills?: Record<string, string[]> | null
   reasoning_effort?: string | null
   reasoning_effort_wire?: string | null
   service_tier?: string | null
@@ -5708,6 +5713,7 @@ export interface CanonicalResumeParams {
   source?: string | null
   editor?: Record<string, unknown> | null
   api_key?: string | null
+  origin?: string | null
   defer_history?: boolean
   omit_messages?: boolean
   cols?: number | null

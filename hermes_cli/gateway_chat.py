@@ -20,10 +20,16 @@ logger = logging.getLogger(__name__)
 _UNSUPPORTED = (
     "image", "worktree", "w",
     "no_restore_cwd",
-    "run_budget", "verbose", "compact",
+    "verbose", "compact",
 )
+# Fork (launch adapter): `--run-budget` is a per-session creation field the gateway freezes and
+# enforces (session_policy ``run_budget``); an owner that lacks it refuses it as an unsupported option.
 _POLICY = ("model", "provider", "reasoning", "toolsets", "max_turns", "base_url", "ignore_rules", "api_key",
-           "yolo", "safe_mode", "ignore_user_config", "skills", "checkpoints", "accept_hooks", "pass_session_id")
+           "yolo", "safe_mode", "ignore_user_config", "skills", "checkpoints", "accept_hooks", "pass_session_id",
+           "run_budget")
+# Creation labels that name a surface (gateway.session_policy.SURFACES, plus ``desktop``). Any other
+# ``--source`` is a caller's provenance label: sent as the typed ``origin`` field, never as a surface.
+_SURFACE_LABELS = frozenset({"cli", "tui", "gui", "desktop", "acp", "tool", "oneshot"})
 # Where each refused option lives now; the refusal names it so the user is not left guessing.
 _RELOCATED = {
     "image": "`hermes --tui` or the Desktop app to attach the image",
@@ -151,7 +157,8 @@ def _workspace_key(cwd):
 async def _resume(client, args, **params):
     """``session.resume``; ``--api-key`` re-supplies a launch-only key an owner restart revoked.
     The owner binds it only to a session launched with that same key (never durable); anything
-    else is a route override and refused like every other creation flag on resume."""
+    else is a route override and refused like every other creation flag on resume (a ``--source``
+    provenance label included: ``check_resume_policy`` compares it with the frozen one)."""
     key = getattr(args, "api_key", None)
     try:
         return await client.rpc("session.resume", **params, **({"api_key": key} if key else {}))
@@ -224,12 +231,19 @@ async def run_gateway_chat(args, emitter=None):
             # an explicit ``--source`` always wins. A remote gateway predating the label stores ``cli``.
             sources = contract.get("sources", [])
             from agent.session_source import create_surface
-            source = create_surface(getattr(args, "source", None) or ("oneshot" if oneshot and "oneshot" in sources else "cli"))
+            # A provenance label (``origin``) leaves the surface to the default rule below.
+            label = getattr(args, "source", None)
+            label = label if label and create_surface(label) in _SURFACE_LABELS else None
+            source = create_surface(label or ("oneshot" if oneshot and "oneshot" in sources else "cli"))
             if source not in sources:
                 raise GatewayClientError(f"Gateway does not support source {source!r}")
             parameters = contract.get("parameters", [])
             policy = _requested_policy(args)
             policy.pop("source", None)
+            if "origin" not in policy:  # fork: a nested client keeps the provenance of the turn that started it
+                from hermes_cli.gateway_session_store import inherited_origin
+                if origin := inherited_origin():
+                    policy["origin"] = origin
             if create_if_missing:
                 policy["title"] = title
             policy.update(env_launch_flags())
@@ -244,7 +258,8 @@ async def run_gateway_chat(args, emitter=None):
             missing = sorted(set(policy) - set(parameters))
             if missing:
                 raise GatewayClientError("Gateway does not support creation options: " + ", ".join(missing))
-            snapshot = await client.rpc("session.create", request_id=uuid.uuid4().hex, source=source, **policy)
+            from hermes_cli.gateway_chat_view import run_request_id
+            snapshot = await client.rpc("session.create", request_id=run_request_id("create"), source=source, **policy)
             if (warning := (snapshot.get("info") or {}).get("config_warning")) and not isinstance(oneshot_prompt, str):
                 print(f"Warning: {warning}", file=sys.stderr)
         if not isinstance(oneshot_prompt, str):  # main's -z writes nothing to stderr on success
@@ -254,6 +269,10 @@ async def run_gateway_chat(args, emitter=None):
             await asyncio.to_thread(write_breadcrumb, snapshot["stored_session_id"])
         if emitter is not None:
             emitter.bind_session(snapshot["stored_session_id"])
+            # Fork (launch adapter, #55 on the gateway path): which `-s` skills the session loaded.
+            record = (snapshot.get("info") or {}).get("launch_skills")
+            if isinstance(record, dict):
+                emitter.emit_skills(record.get("loaded"), record.get("missing"))
         from hermes_cli.program_resume import bypass_flags
         view = GatewayChatView(client, snapshot, quiet=quiet, emitter=emitter,
                                usage_file=getattr(args, "usage_file", None),
@@ -270,7 +289,84 @@ async def run_gateway_chat(args, emitter=None):
                 merged = isinstance(metadata, dict) and metadata.get(MODEL_ONLY_DISPLAY_METADATA_KEY)
                 if row.get("role") in {"user", "assistant"} and isinstance(row.get("content"), str) and not merged:
                     print(f"{row['role']}: {row['content']}")
-        return await view.run(query, oneshot=oneshot)
+        with _spawner_stop_on_term() as term:
+            try:
+                return await view.run(query, oneshot=oneshot)
+            except asyncio.CancelledError:
+                if not term.fired:
+                    raise
+                stopped = await _stop_run_on_owner(client, snapshot, list(view.mine))
+                if view.submitting and not view.mine:
+                    stopped = False  # stopped mid-submit: the owner may run it, so never report it as stopped
+                raise RunStopped(stopped) from None
+
+
+class RunStopped(Exception):
+    """Fork (launch adapter): a spawner stopped its run with SIGTERM; ``stopped`` is the owner's verdict."""
+
+    def __init__(self, stopped):
+        super().__init__("stopped" if stopped else "interrupt sent; still running")
+        self.stopped = stopped
+
+
+RUN_STOP_WAIT_SECONDS = 20.0
+
+
+class _TermGuard:
+    fired = False
+
+
+@contextlib.contextmanager
+def _spawner_stop_on_term():
+    """Fork (launch adapter): for a spawner-owned run (``HERMES_CHAT_RUN_ID``), SIGTERM stops the TURN, not
+    just this client: the run is cancelled here and interrupted on the gateway. Upstream's detach (the
+    turn keeps running) stays the behaviour of every other client and of Ctrl-C."""
+    import signal
+    from hermes_cli.gateway_chat_view import spawner_run
+    guard = _TermGuard()
+    if not spawner_run():
+        yield guard
+        return
+    loop, task = asyncio.get_running_loop(), asyncio.current_task()
+
+    def on_term():
+        guard.fired = True
+        task.cancel()
+    try:
+        loop.add_signal_handler(signal.SIGTERM, on_term)
+    except (NotImplementedError, RuntimeError, ValueError):  # not the main thread / no signal support
+        yield guard
+        return
+    try:
+        yield guard
+    finally:
+        loop.remove_signal_handler(signal.SIGTERM)
+
+
+async def _stop_run_on_owner(client, snapshot, admissions):
+    """Cancel THIS run's own admissions (``prompt.cancel``: a queued one is retired, a started one is interrupted),
+    never whatever else the session is running, then poll until the owner reports each terminal (bounded).
+    True when they all stopped (or the run had admitted nothing)."""
+    import time
+    session_id = snapshot.get("session_id") or snapshot["stored_session_id"]
+    if not admissions:
+        return True
+    for admission in admissions:
+        try:
+            await client.rpc("prompt.cancel", session_id=session_id, admission_id=admission)
+        except GatewayClientError:
+            pass  # already terminal, or refused: the receipts below decide
+    deadline = time.monotonic() + RUN_STOP_WAIT_SECONDS
+    try:
+        while time.monotonic() < deadline:
+            receipts = [await client.rpc("prompt.receipt", session_id=session_id, admission_id=admission)
+                        for admission in admissions]
+            if all((receipt or {}).get("status") == "terminal" for receipt in receipts):
+                return True
+            await asyncio.sleep(0.5)
+    except GatewayClientError:
+        return False
+    return False
 
 
 _RESUME_POLICY_MISMATCH = "Resume retains gateway session policy; creation overrides are unsupported on resume."
@@ -319,7 +415,8 @@ def _requested_policy(args):
             policy.pop("skills")
     if getattr(args, "source", None):
         from agent.session_source import create_surface
-        policy["source"] = create_surface(args.source)
+        label = create_surface(args.source)
+        policy["source" if label in _SURFACE_LABELS else "origin"] = label
     return policy
 
 
@@ -420,6 +517,14 @@ def launch_from_args(args) -> int:
         if code == 1 and (out_of_space if isinstance(exc, GatewayUnavailableError) else says_disk_full)(exc):
             message = disk_full_notice("Hermes could not start this chat.")
         return failed(message, code)
+    except RunStopped as stop:
+        # Fork (launch adapter): the spawner's SIGTERM; the result is interrupted (130) either way, and
+        # stderr says whether the owner confirmed the turn stopped.
+        print("Stopped: the run's turn was interrupted on the gateway." if stop.stopped else
+              "Interrupt sent; the gateway still reported the turn running.", file=sys.stderr)
+        if emitter is not None:
+            return emitter.emit_result({"interrupted": True}, exit_code=130)
+        return 130
     except KeyboardInterrupt:
         print("Detached; accepted work continues at the gateway.", file=sys.stderr)
         if emitter is not None:
