@@ -53,7 +53,9 @@ def test_another_agents_database_is_never_upgraded(host, me, other):
     assert _version(homes[other]) == 32
 
 
-@pytest.mark.parametrize("config", ["gateway: [broken\n", "- just\n- a list\n", "gateway: yes please\n", None])
+@pytest.mark.parametrize("config", ["gateway: [broken\n", "- just\n- a list\n", "gateway: yes please\n", None,
+                                    "gateway:\n  standalone: maybe\n", "gateway:\n  standalone:\n",
+                                    "gateway:\n  standalone: [false]\n"])
 @pytest.mark.parametrize("broken", ["alex", "dumx"])
 def test_an_unreadable_config_is_not_permission_to_upgrade(host, config, broken):
     """Broken on either side: the other agent's, or this process's own. ``None``: the file cannot be opened."""

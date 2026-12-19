@@ -1120,7 +1120,11 @@ def _confirmed_not_standalone(home: Path) -> bool:
     if config is None:
         return True
     gateway = config.get("gateway") if isinstance(config, dict) else "malformed"
-    return gateway is None or isinstance(gateway, dict) and not _standalone_truthy(gateway.get("standalone"))
+    if gateway is None or isinstance(gateway, dict) and "standalone" not in gateway:
+        return True
+    value = gateway["standalone"] if isinstance(gateway, dict) else None
+    from utils.booleans import parse_bool_token
+    return value is False or isinstance(value, str) and parse_bool_token(value) is False
 
 
 def profiles_to_serve(multiplex: bool, *, include_standalone: bool = False, include_parked: bool = False,
