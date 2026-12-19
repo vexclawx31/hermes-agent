@@ -20,6 +20,7 @@ from contextlib import suppress
 from pathlib import Path
 
 from agent.i18n import t
+from agent.plugin_author import event_plugin_author
 from gateway.config import Platform
 from gateway.inbound_reply_context import reply_pointer
 from gateway.platforms.base_delivery_ledger import reply_is_private
@@ -37,6 +38,7 @@ from gateway.run_inbound_unauthorized import (
     unauthorized_owner_hint,
 )
 from gateway.session import SessionSource, build_session_context, label_shared_sender
+from gateway.speaker_tag import escape_speaker_tag_lines
 from gateway.turn_lease import TurnLeaseTimeoutError
 from hermes_cli.observability.shared_metrics_busy import (
     note_busy_admitting, note_busy_outcome, settle_busy_arrival, stamp_busy_arrival)
@@ -544,6 +546,15 @@ class GatewayInboundMixin(
         if _confirm_choice is not None:
             if _refusal := self._refused_slash_confirm(event, _quick_key, _pending_confirm.get("confirm_id") or ""):
                 return _refusal  # left pending for its requester
+            # Confirming needs the right to run the confirmed command itself; "always" also rewrites
+            # config, so it needs /approve. In a shared session this keeps a participant without
+            # those rights from answering someone else's prompt.
+            from gateway.slash_access import invocation_keys
+            _confirmed_cmd, _, _confirmed_args = (
+                str(_pending_confirm.get("command") or "").strip().lstrip("/!").lower().partition(" "))
+            _needed = ("approve",) if _confirm_choice == "always" else invocation_keys(_confirmed_cmd, _confirmed_args)
+            if _needed[0] and self._check_slash_access(event.source, *_needed) is not None:
+                return None
             _resolved = await _slash_confirm_mod.resolve(
                 _quick_key, _pending_confirm.get("confirm_id"), _confirm_choice,
             )
@@ -626,7 +637,10 @@ class GatewayInboundMixin(
         from gateway.platforms.base import merge_pending_message_event
         adapter = self._delivery_adapter_for(source)
         if adapter:
-            merge_pending_message_event(adapter._pending_messages, _quick_key, event, merge_text=merge_text)
+            # Never into a slot across a plugin-author boundary: the event takes its FIFO place.
+            merge_pending_message_event(
+                adapter._pending_messages, _quick_key, event, merge_text=merge_text,
+                queue_behind=lambda queued: self._enqueue_fifo(_quick_key, queued, adapter))
 
     async def _hm_busy_slash_or_photo(
         self, event: MessageEvent, source: SessionSource, _quick_key: str
@@ -1523,10 +1537,22 @@ class GatewayInboundMixin(
             logger.debug("Failed to restore one-turn model override", exc_info=True)
 
     def _prefix_inbound_sender_context(self, event: MessageEvent, source: SessionSource, message_text: str) -> str:
-        """Attribute the sender in shared multi-user sessions and prepend history-backfill channel context."""
+        """Attribute the sender in shared multi-user sessions and prepend history-backfill channel context.
+        A plugin-authored event is tagged with its author in every chat type, never its origin's human."""
+        _plugin_author = event_plugin_author(event)
+        if _plugin_author is not None:
+            # Name and id were validated by the host (agent/plugin_author.py): no brackets, newlines
+            # or controls, so the tag cannot be closed early or pose as another speaker.
+            # A merged (mixed) event cannot be attributed to the agent alone: no one is named.
+            _tag = "unknown author" if getattr(event, "_mixed_senders", False) else _plugin_author.name_tag()
+            message_text = f"[{_tag}] {message_text}"
+            if getattr(event, "channel_context", None):
+                message_text = f"{event.channel_context}\n\n[New message]\n{message_text}"
+            return message_text
         message_text = label_shared_sender(
             source, message_text, group_sessions_per_user=getattr(self.config, "group_sessions_per_user", True),
-            thread_sessions_per_user=getattr(self.config, "thread_sessions_per_user", False))
+            thread_sessions_per_user=getattr(self.config, "thread_sessions_per_user", False),
+            mixed_senders=getattr(event, "_mixed_senders", False) is True)
         # After the sender-prefix so the prefix applies only to the trigger message, not the backfill.
         if getattr(event, "channel_context", None):
             message_text = f"{event.channel_context}\n\n[New message]\n{message_text}"
@@ -1701,7 +1727,8 @@ class GatewayInboundMixin(
             # it's disambiguation (*which* prior message), not deduplication.
             # Adapters resolve the original message (or the user's native partial quote).
             # A preview here silently loses later list items and code; keep that context intact.
-            reply_text = event.reply_to_text
+            # The quoted message is another speaker's text: its lines must not pose as a speaker tag.
+            reply_text = escape_speaker_tag_lines(event.reply_to_text)
             own = bool(getattr(event, "reply_to_is_own_message", False))
             replied_to = (source.platform, source.chat_id, event.reply_to_message_id)
             message_text = f"{reply_pointer(str(reply_text), own_message=own, replied_to=replied_to)}\n\n{message_text}"

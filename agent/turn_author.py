@@ -56,24 +56,39 @@ def local_origin() -> str:
     return (_clean_text(host) or "").replace("/", "")
 
 
-def parse_turn_author(raw: Any) -> Optional[dict[str, Any]]:
+def parse_turn_author(raw: Any, *, keep_verified: bool = False) -> Optional[dict[str, Any]]:
     """Normalize a dict or JSON string into ``{"id", "name", "is_bot"}``; None for anything else or without id and name.
     The id is whatever the transport knows the sender by: ``bot:<profile>`` on a bot-mode delivery inside one
     install, ``bot:<connection>/<profile>`` when the Desktop relayed it from another machine,
     ``bot:<hostname>/<profile>`` on a peer dm, the platform user id elsewhere.
-    An ``origin`` field qualifies a bare ``bot:<profile>`` id the same way."""
+    An ``origin`` field qualifies a bare ``bot:<profile>`` id the same way.
+    ``verified`` (the gateway's trusted-sender flag, agent/recall_scope.py attribution) survives only with
+    ``keep_verified``: a client-supplied author (API server, env) can never claim it.
+    Plugin authors (agent/plugin_author.py) are gateway-built only: with ``keep_verified`` a ``plugin:``
+    id marked ``origin: "plugin"`` is re-validated and kept exactly (or refused); without it a
+    ``plugin:`` id is refused. Everywhere else ``origin`` keeps its one meaning (qualifying a bare
+    ``bot:`` id, unchanged for bot-relay callers), so a client can never mint a plugin author."""
     try:
         if isinstance(raw, (str, bytes)):
             raw = json.loads(raw)
         if not isinstance(raw, Mapping):
             return None
+        if keep_verified and raw.get("origin") == "plugin" and str(raw.get("id") or "").startswith("plugin:"):
+            from agent.plugin_author import gateway_turn_author
+            return gateway_turn_author(raw)
         author = {
             "id": _clean_text(raw.get("id")),
             "name": _clean_text(raw.get("name")),
             "is_bot": _bot_flag(raw.get("is_bot")),
         }
+        if not keep_verified and author["id"] and author["id"].lower().startswith("plugin:"):
+            return None
         if author["id"] is None and author["name"] is None:
             return None
+        if keep_verified and isinstance(raw.get("verified"), bool):
+            author["verified"] = raw["verified"]
+            if label_id := _clean_text(raw.get("label_id")):
+                author["label_id"] = label_id  # privacy.redact_pii form of the id for memory labels
         # Runtime-written chain fields of a bot-to-bot delivery (agent/bot_chain.py); never model input.
         hops = raw.get("hops")
         if isinstance(hops, int) and not isinstance(hops, bool) and 0 < hops <= _MAX_CHAIN_HOPS:

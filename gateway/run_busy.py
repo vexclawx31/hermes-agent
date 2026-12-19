@@ -17,6 +17,7 @@ import json
 import os
 import time
 from agent.i18n import t
+from agent.plugin_author import event_plugin_author
 from agent.session_activity import format_iteration_progress
 from approval.slash_confirm import approval_input_words  # catalog plugins import it from here (scripts/ci/catalog_core_imports)
 from gateway.config import Platform
@@ -133,9 +134,10 @@ class GatewayBusySessionMixin:
 
     def _requeue_at_depth_cap(
         self, session_key: Optional[str], source: SessionSource, pending_event: Optional[MessageEvent],
-        pending: Optional[str],
+        pending: Optional[str], *, unattributed: bool = False,
     ) -> None:
-        """Hand the follow-up the recursion cap refused back to the adapter FIFO, at its head."""
+        """Hand the follow-up the recursion cap refused back to the adapter FIFO, at its head. *unattributed*: the
+        turn was interrupted, so an eventless *pending* is interrupt text, which names no author (``bind_followup_turn_sender``)."""
         adapter = self._delivery_adapter_for(source)
         if not (adapter and session_key and (pending_event or pending)):
             return
@@ -143,6 +145,9 @@ class GatewayBusySessionMixin:
             # An eventless follow-up (leftover /steer, interrupt text) has no slot entry of its
             # own; give it one so it survives like any queued turn.
             pending_event = self._carry_over_event(session_key, source, pending or "")
+            if unattributed:
+                pending_event._mixed_senders = True
+                pending_event.user_id = pending_event.user_name = ""
         self._requeue_event_at_front(session_key, pending_event, adapter)
 
     def _carry_over_event(self, session_key: str, source: SessionSource, text: str) -> MessageEvent:
@@ -157,8 +162,16 @@ class GatewayBusySessionMixin:
         prompt, pinned_source = self._pinned_channel_inputs(session_key, None, source, internal=True)
         running = self._session_state(session_key).turn.running_event()
         actor = running if getattr(running, "user_id", None) is not None else getattr(running, "source", None)
-        return MessageEvent(text=text, source=pinned_source, channel_prompt=prompt, allow_gateway_control=False,
-                            user_id=getattr(actor, "user_id", None), user_name=getattr(actor, "user_name", None))
+        event = MessageEvent(text=text, source=pinned_source, channel_prompt=prompt, allow_gateway_control=False,
+                             user_id=getattr(actor, "user_id", None), user_name=getattr(actor, "user_name", None))
+        # Fork: sender roles and labels read the source, the turn opener's. Text left over from a turn several
+        # people wrote into is nobody's alone: without the mark it would run as the opener, role included.
+        from gateway.session_context import turn_sender_changed
+        event._mixed_senders = (getattr(running, "_mixed_senders", False) is True
+                                or getattr(running, "user_id", None) == "" or turn_sender_changed(pinned_source))
+        if event._mixed_senders:
+            event.user_id = event.user_name = ""  # no single actor: approvals raised in its turn bind to nobody
+        return event
 
     def _requeue_event_at_front(self, session_key: str, event: MessageEvent, adapter: Any) -> None:
         """Restore *event* at the FIFO head without dropping a staged next turn.
@@ -732,6 +745,8 @@ class GatewayBusySessionMixin:
             and getattr(existing, "inherit_channel_pin", False) == getattr(event, "inherit_channel_pin", False)
             and getattr(existing, "allow_gateway_control", True)
             == getattr(event, "allow_gateway_control", True)
+            # A plugin-authored event never shares a slot with a human or another author's event.
+            and event_plugin_author(existing) == event_plugin_author(event)
             and all(
                 (getattr(existing, "metadata", None) or {}).get(key)
                 == (getattr(event, "metadata", None) or {}).get(key)
@@ -906,6 +921,10 @@ class GatewayBusySessionMixin:
             if event.allow_gateway_control and has_blocking_approval(session_key):
                 _raw_text = (event.text or "").strip().lower()
                 _match = self._plaintext_approval_words().get(_raw_text)
+                # Same admin gate as the slash forms: in a shared group session any participant's
+                # "yes" reaches this queue, and only someone allowed to run /approve may answer it.
+                if _match is not None and self._check_slash_access(event.source, _match[0]) is not None:
+                    _match = None
                 if _match is not None:
                     _verb, _normalized_args = _match
                     _approval_handler = (
@@ -1035,8 +1054,12 @@ class GatewayBusySessionMixin:
         or None when a newer turn already owns the slot. A plugin turn waiting for the session's
         background work stops waiting, as for a person's queued input."""
         from gateway.run_plugin_injection import person_input_joined_turn
+        from gateway.session_context import fold_turn_sender, turn_sender_vars
         person_input_joined_turn(self, session_key)
         turn = self._session_state(session_key).turn
+        # The folded text is now part of the running turn: its tool hooks must not keep the first
+        # sender's role if someone else wrote it (fail closed, even when a newer turn owns the slot).
+        fold_turn_sender(session_key, turn_sender_vars(event, event))
         if turn.agent is not running_agent:
             return None
         running = turn.running_event()  # a drained queued follow-up's event, else the opener's
@@ -1161,7 +1184,15 @@ class GatewayBusySessionMixin:
     async def _handle_active_session_busy_message(self, event: MessageEvent, session_key: str) -> bool:
         # Gateway wakes have no external user identity. Admit them before auth/drain/approval
         # handling, without merging their text into an already queued human message.
-        if event.internal and event.allow_gateway_control:
+        # A host-built agent-origin plugin turn (gateway.injected_turn) has no user either; it was admitted by
+        # its gateway.agent_origin grant at dispatch, so it queues behind the active turn like a gateway wake
+        # instead of failing the human check and being dropped.
+        from gateway.injected_turn import spec_of_event
+        from agent.plugin_author import event_plugin_author
+        _spec = spec_of_event(event)
+        _agent_origin = (event.internal and _spec is not None and _spec.agent_origin
+                         and event_plugin_author(event) is not None)
+        if (event.internal and event.allow_gateway_control) or _agent_origin:
             adapter = self._delivery_adapter_for(event.source)
             if adapter and session_key in getattr(adapter, "_pending_messages", {}):
                 self._queue_or_replace_pending_event(session_key, event)
