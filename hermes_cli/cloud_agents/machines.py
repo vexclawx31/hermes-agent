@@ -132,7 +132,15 @@ def relist_now(account: Account, session: Session, is_self: SelfIdentity) -> Non
 
 
 def start_discovery(name: str) -> None:
-    """Boot, sign-in and pool claim must not wait for a login refresh or depend on Portal."""
+    """Boot, sign-in and pool claim must not wait for a login refresh or depend on Portal.
+
+    Not on a standalone gateway (fork): it serves only its own profile, and entering the default one for the install
+    login turns the whole process into a multi-profile host, which then refuses the memory writes of a turn in flight."""
+    from hermes_cli.profiles import profile_is_standalone
+    from hermes_constants import get_process_hermes_home
+    if profile_is_standalone(get_process_hermes_home()):
+        return
+
     def discover() -> None:
         try:
             list_in_background()
