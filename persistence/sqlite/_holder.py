@@ -23,7 +23,7 @@ import time
 import uuid
 import weakref
 from collections import deque
-from contextlib import AbstractContextManager, contextmanager, suppress
+from contextlib import AbstractContextManager, closing, contextmanager, suppress
 from pathlib import Path
 from typing import Any, Callable, Generator, Literal, Optional, Protocol, TypeVar, overload
 
@@ -432,6 +432,7 @@ class StoreHolder:
     def _open_writer(self) -> None:
         """Writable open: preflight, zero-byte quarantine, connect + schema (one in-place repair of a
         malformed sqlite_master), generation stamp."""
+        self._refuse_upgrading_another_agent()
         # Never materialize a deleted/archived named profile's home: a multiplexer or Desktop backend
         # still holding the profile's route would otherwise re-scaffold it on the next turn (#94590).
         mkdir_under_hermes_home(self.db_path.parent)
@@ -548,6 +549,22 @@ class StoreHolder:
         set_last_init_error(msg)
         if qpath is None and self.db_path.exists() and has_invalid_sqlite_header_preopen(self.db_path):
             raise sqlite3.DatabaseError(msg)
+
+    def _refuse_upgrading_another_agent(self) -> None:
+        """Opening a store for writing upgrades it in place. Never do that to the store of another agent that runs on
+        its own (a standalone profile): it may be live on an older core (fork, staged upgrades)."""
+        from hermes_cli.profiles import is_another_agents_home
+        from persistence.sqlite._schema_ddl import SCHEMA_VERSION
+        if not self.db_path.is_file() or not is_another_agents_home(self.db_path.parent):
+            return
+        with closing(sqlite3.connect(f"{self.db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=1.0)) as conn:
+            try:
+                row = conn.execute("SELECT version FROM schema_version LIMIT 1").fetchone()
+            except sqlite3.OperationalError:  # no version table, or busy: cannot prove it is already ours to write
+                row = (0,)
+        if row is None or int(row[0]) < SCHEMA_VERSION:
+            raise sqlite3.OperationalError(
+                f"refusing to upgrade {self.db_path}: it belongs to another standalone agent")
 
     def _open_writer_conn(self) -> sqlite3.Connection:
         """Connect + WAL/pragma setup for a writer connection (no schema init). Short timeout:

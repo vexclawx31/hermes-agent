@@ -1096,6 +1096,14 @@ def profile_is_parked(home: Path) -> bool:
 _parked_default_warned: set[Path] = set()
 
 
+def is_another_agents_home(home: Path) -> bool:
+    """Whether *home* belongs to an agent this process must leave alone (fork): another home, and one of the two is a
+    standalone profile. A standalone agent runs its own release and may still be on an older core."""
+    from hermes_constants import get_process_hermes_home
+    own, other = Path(get_process_hermes_home()).resolve(), Path(home).resolve()
+    return own != other and (profile_is_standalone(other) or profile_is_standalone(own))
+
+
 def profiles_to_serve(multiplex: bool, *, include_standalone: bool = False, include_parked: bool = False,
                       include_run_elsewhere: bool = False) -> list[tuple[str, Path]]:
     """``(profile_name, hermes_home)`` pairs a gateway should serve — the single chokepoint
