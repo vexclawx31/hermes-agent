@@ -9,6 +9,7 @@
  *   GET  /messages       - Long-poll for new incoming messages
  *   POST /send           - Send a message { chatId, message, replyTo?, mentions? }
  *   POST /edit           - Edit a sent message { chatId, messageId, message }
+ *   POST /delete         - Delete an own group message for everyone { chatId, messageId }
  *   POST /send-media     - Send media natively { chatId, filePath, mediaType?, caption?, fileName?, mentions? }
  *   POST /send-location  - Send location pin { chatId, latitude, longitude, name?, address? }
  *   POST /typing         - Send typing indicator { chatId }
@@ -60,6 +61,15 @@ import {
   parseWaVersionOverride,
   pollCreationMessageFromPayload,
   pollUpdateForAggregation,
+  summarizeGroups,
+  createDeliveryStatusStore,
+  createHistoryQueue,
+  receiptStatus,
+  GROUP_JID_RE,
+  isArchivableHistoryMessage,
+  BRIDGE_CAPABILITIES,
+  createDeleteHandler,
+  queueOwnGroupMutation,
   writeJsonLine,
 } from './bridge_helpers.js';
 
@@ -132,6 +142,14 @@ try {
   }
   SCRIPT_HASH = digest.digest('hex').slice(0, 16);
 } catch {}
+// Release tree hash of a HERMES_HOME bridge copy (first token of the marker the Python side writes
+// on refresh). Covers every bridge file, so a change to a helper module is caught too. Empty when
+// running in place from the install tree.
+let TREE_HASH = '';
+try {
+  TREE_HASH = readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), '.hermes-release-hash'), 'utf8')
+    .trim().split(/\s+/)[0] || '';
+} catch {}
 const PAIR_ONLY = args.includes('--pair-only');
 // Exit status the gateway adapter reads as a non-retryable "pair with a passkey first" (PASSKEY_REQUIRED_EXIT in adapter.py).
 const PASSKEY_REQUIRED_EXIT = 78;
@@ -198,7 +216,7 @@ function sendWithTimeout(chatId, payload, options = {}, timeoutMs = SEND_TIMEOUT
   let timer;
   const timeoutPromise = new Promise((_, reject) => {
     timer = setTimeout(
-      () => reject(new Error(`sendMessage timed out after ${timeoutMs / 1000}s`)),
+      () => reject(Object.assign(new Error(`sendMessage timed out after ${timeoutMs / 1000}s`), { code: 'SEND_TIMEOUT' })),
       timeoutMs,
     );
   });
@@ -410,8 +428,14 @@ function enqueuePollUpdateEvent({ key, update, selectedOptions, aggregation }) {
   }
 }
 
+const deliveryStatuses = createDeliveryStatusStore(512);
+// History sync (bootstrap/recent/on-demand) for groups: archived by the gateway, never answered.
+const historyQueue = createHistoryQueue(5000);
+const HISTORY_BATCH = 200;
+
 function rememberSentId(id) {
   recentlySentIds.remember(id);
+  deliveryStatuses.track(id);
 }
 
 // Receipts get their own bound: one reply to a large group brings a receipt per member, and in the
@@ -612,6 +636,9 @@ async function startSocket() {
 
   sock.ev.on('messages.update', async (updates) => {
     for (const { key, update } of updates || []) {
+      if (key?.fromMe && key?.id && Number.isInteger(update?.status)) {
+        deliveryStatuses.update(key.id, update.status);
+      }
       if (update?.status !== undefined) enqueueDeliveryStatus({ key, update });
       if (!update?.pollUpdates) continue;
       const pollCreationId = key?.id || update.pollUpdates?.[0]?.pollCreationMessageKey?.id;
@@ -662,6 +689,46 @@ async function startSocket() {
     }
   });
 
+  sock.ev.on('message-receipt.update', (updates) => {
+    const ownIds = [normalizeWhatsAppId(sock.user?.id), normalizeWhatsAppId(sock.user?.lid)].filter(Boolean);
+    for (const { key, receipt } of updates || []) {
+      // Only messages this bridge sent; never start tracking from a receipt.
+      if (!key?.fromMe || !key?.id || !deliveryStatuses.has(key.id)) continue;
+      const status = receiptStatus(receipt, ownIds);
+      if (status) deliveryStatuses.update(key.id, status);
+    }
+  });
+
+  sock.ev.on('messaging-history.set', async ({ messages, syncType }) => {
+    const botIds = Array.from(new Set([
+      normalizeWhatsAppId(sock.user?.id),
+      normalizeWhatsAppId(sock.user?.lid),
+    ].filter(Boolean)));
+    let queued = 0;
+    for (const msg of messages || []) {
+      const chatId = msg?.key?.remoteJid || '';
+      if (!msg?.message || !chatId.endsWith('@g.us') || !isArchivableHistoryMessage(msg)) continue;
+      const senderId = msg.key.fromMe ? (botIds[0] || '') : (msg.key.participant || '');
+      const senderAltId = normalizeWhatsAppId(msg.key.participantAlt || '');
+      const resolvedSenderId = senderAltId.endsWith('@s.whatsapp.net') ? senderAltId : senderId;
+      try {
+        // No media download for history: archive text and metadata only.
+        const event = await extractBridgeEvent({
+          msg, chatId, senderId: resolvedSenderId, senderNumber: resolvedSenderId.replace(/@.*/, ''),
+          botIds, isGroup: true,
+        });
+        if (!event.body && !event.hasMedia) continue;
+        event.fromMe = !!msg.key.fromMe;
+        event.upsertType = 'history';
+        historyQueue.push(event);
+        queued += 1;
+      } catch {
+        // A malformed history message never stops the rest of the batch.
+      }
+    }
+    console.log(`[bridge] history sync (type ${syncType ?? '?'}): ${queued} group messages queued`);
+  });
+
   sock.ev.on('messages.upsert', async ({ messages, type }) => {
     // In self-chat mode, your own messages commonly arrive as 'append' rather
     // than 'notify'. Accept both and filter agent echo-backs below.
@@ -699,6 +766,12 @@ async function startSocket() {
       let fromOwner = false;
       if (msg.key.fromMe) {
         if (isGroup || chatId.includes('status')) {
+          // Own edits/revokes in groups reach observers only, so a plugin can confirm its own mutations.
+          const mutation = isGroup ? queueOwnGroupMutation(msg, messageQueue, MAX_QUEUE_SIZE) : null;
+          if (mutation) {
+            emitDebugEvent({ stage: 'queued_own_mutation', kind: mutation.ownMutation, chatId: redactWhatsAppId(chatId) });
+            continue;
+          }
           emitDebugEvent({
             stage: 'ignored',
             reason: isGroup ? 'from_me_group' : 'from_me_status',
@@ -923,6 +996,8 @@ async function startSocket() {
         mediaType: event.mediaType,
         mediaUrls: event.mediaUrls,
       });
+      // 'append' = history/offline replay; the adapter archives it but never answers it.
+      event.upsertType = type;
       messageQueue.push(event);
       emitDebugEvent({
         stage: 'queued',
@@ -996,8 +1071,39 @@ app.use(express.json());
 // Poll for new messages (long-poll style)
 app.get('/messages', (req, res) => {
   const msgs = messageQueue.splice(0, messageQueue.length).concat(deliveryQueue.splice(0, deliveryQueue.length));
-  msgs.push(decryptHealthEvent());
-  res.json(msgs);
+  // History only for adapters that opt in (they archive it and never answer it); older adapters only
+  // filter live 'append' replays and could answer a history message that mentions the bot.
+  const out = req.query.history === '1' ? msgs.concat(historyQueue.take(HISTORY_BATCH)) : msgs;
+  out.push(decryptHealthEvent());
+  res.json(out);
+});
+
+const historyRequestsInFlight = new Set();
+
+// Ask the phone for older messages of one group before a known message (WhatsApp on-demand history
+// sync). Results arrive asynchronously through messaging-history.set and are archived, never answered.
+app.post('/history-request', async (req, res) => {
+  if (!sock || connectionState !== 'connected') {
+    return res.status(503).json({ error: 'Not connected to WhatsApp' });
+  }
+  const { chatId, messageId, fromMe, timestampMs, count } = req.body || {};
+  const n = Number.isInteger(count) ? Math.min(Math.max(count, 1), 50) : 50;
+  if (typeof chatId !== 'string' || !GROUP_JID_RE.test(chatId) || typeof messageId !== 'string' || !messageId
+      || messageId.length > 128 || !Number.isFinite(timestampMs) || timestampMs < 1e12) {
+    return res.status(400).json({ error: 'group chatId, messageId (<=128) and timestampMs (milliseconds) are required' });
+  }
+  if (historyRequestsInFlight.has(chatId)) {
+    return res.status(429).json({ error: 'A history request for this group is already in flight' });
+  }
+  historyRequestsInFlight.add(chatId);
+  setTimeout(() => historyRequestsInFlight.delete(chatId), 15000);
+  try {
+    const requestId = await sock.fetchMessageHistory(n, { remoteJid: chatId, id: messageId, fromMe: !!fromMe }, timestampMs);
+    return res.json({ success: true, requestId, count: n });
+  } catch (err) {
+    console.warn('[bridge] history request failed:', err.message);
+    return res.status(500).json({ error: 'History request failed' });
+  }
 });
 
 // Send a message
@@ -1073,6 +1179,12 @@ app.post('/edit', async (req, res) => {
     res.status(500).json({ error: err.message });
   }
 });
+
+// Delete an own group message for everyone (handler and status contract in bridge_helpers.js).
+app.post('/delete', createDeleteHandler({
+  isConnected: () => !!sock && connectionState === 'connected',
+  send: (chatId, payload) => sendWithTimeout(chatId, payload),
+}));
 
 // Send media (image, video, document) natively
 app.post('/send-media', async (req, res) => {
@@ -1287,6 +1399,25 @@ app.get('/chat/:id', async (req, res) => {
   });
 });
 
+// Joined groups with participant ids (for archive discovery and resolving native mention targets)
+app.get('/groups', async (req, res) => {
+  if (!sock || connectionState !== 'connected') {
+    return res.status(503).json({ error: 'Not connected to WhatsApp' });
+  }
+  try {
+    return res.json({ groups: summarizeGroups(await sock.groupFetchAllParticipating()) });
+  } catch (err) {
+    console.warn('[bridge] failed to list groups:', err.message);
+    return res.status(500).json({ error: 'Failed to list groups' });
+  }
+});
+
+// Delivery status of a message this bridge sent (unknown ids → 404)
+app.get('/message-status/:id', (req, res) => {
+  const status = deliveryStatuses.get(req.params.id);
+  return status ? res.json(status) : res.status(404).json({ error: 'Unknown message id' });
+});
+
 // Health check
 app.get('/health', (req, res) => {
   const decrypt = decryptHealth.snapshot();
@@ -1298,13 +1429,16 @@ app.get('/health', (req, res) => {
     queueLength: messageQueue.length,
     uptime: process.uptime(),
     scriptHash: SCRIPT_HASH,
+    treeHash: TREE_HASH,
     sendReadReceipts: SEND_READ_RECEIPTS,
     waVersion: waVersion.version ? waVersion.version.join('.') : null,
     waVersionSource: waVersion.source,
     versionRefusals,
     // path.resolve, not realpath: the adapter compares against os.path.abspath, which keeps symlinks.
     session: path.resolve(SESSION_DIR),
-    capabilities: { outboundMentions: true },
+    capabilities: BRIDGE_CAPABILITIES,
+    historyQueueLength: historyQueue.size,
+    historyDropped: historyQueue.dropped,
   });
 });
 

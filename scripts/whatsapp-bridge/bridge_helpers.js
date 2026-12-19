@@ -217,6 +217,196 @@ export function pollUpdateForAggregation({
   return null;
 }
 
+// Highest delivery status seen per sent message id (Baileys proto WebMessageInfo.Status:
+// 1 pending, 2 server ack, 3 delivered, 4 read, 5 played). Bounded FIFO like outbound_ids.js.
+export const SEND_STATUS_NAMES = { 0: 'error', 1: 'pending', 2: 'server_ack', 3: 'delivery_ack', 4: 'read', 5: 'played' };
+
+export function createDeliveryStatusStore(limit = 512) {
+  const statuses = new Map();
+  return {
+    track(id) {
+      if (!id || statuses.has(id)) return;
+      statuses.set(id, { status: 1, updatedAt: Date.now() });
+      while (statuses.size > limit) statuses.delete(statuses.keys().next().value);
+    },
+    has(id) {
+      return Boolean(id) && statuses.has(id);
+    },
+    update(id, status) {
+      if (!id || !Number.isInteger(status)) return false;
+      if (!statuses.has(id)) this.track(id); // an ack can arrive before /send returns
+      const current = statuses.get(id);
+      // An error after delivery (3+) is a late artefact; never downgrade a delivered/read message.
+      if ((status === 0 && current.status < 3) || status > current.status) {
+        statuses.set(id, { status, updatedAt: Date.now() });
+      }
+      return true;
+    },
+    get(id) {
+      const current = statuses.get(id);
+      if (!current) return null;
+      return { messageId: id, status: SEND_STATUS_NAMES[current.status] || String(current.status), updatedAt: current.updatedAt };
+    },
+  };
+}
+
+// Delivery status from a per-participant group receipt (message-receipt.update): read beats delivered.
+// Receipts from our own account (the sending phone's ``sender`` receipt) say nothing about recipients.
+export function receiptStatus(receipt, ownIds = []) {
+  if (!receipt) return null;
+  if (ownIds.length && ownIds.includes(normalizeWhatsAppId(receipt.userJid || ''))) return null;
+  if (receipt.readTimestamp || receipt.playedTimestamp) return 4;
+  if (receipt.receiptTimestamp) return 3;
+  return null;
+}
+
+// Bounded FIFO for history-sync events: drained a slice at a time so a large sync never crowds out
+// live messages (which keep their own small queue). Overflow drops the oldest and is counted.
+export function createHistoryQueue(limit = 5000) {
+  const items = [];
+  let dropped = 0;
+  return {
+    push(event) {
+      items.push(event);
+      while (items.length > limit) {
+        items.shift();
+        dropped += 1;
+      }
+    },
+    get dropped() {
+      return dropped;
+    },
+    take(n) {
+      return items.splice(0, Math.max(0, n));
+    },
+    get size() {
+      return items.length;
+    },
+  };
+}
+
+// Group JIDs only (creator-timestamp form or numeric), as accepted by POST /history-request.
+export const GROUP_JID_RE = /^[0-9]{6,}(-[0-9]+)?@g\.us$/;
+
+// POST /delete body: a group JID and a non-empty message id of at most 128 chars; null when invalid.
+export function parseDeleteRequest(body) {
+  const { chatId, messageId } = body || {};
+  if (typeof chatId !== 'string' || !GROUP_JID_RE.test(chatId)) return null;
+  if (typeof messageId !== 'string' || !messageId || messageId.length > 128) return null;
+  return { chatId, messageId };
+}
+
+// GET /health capabilities: an object, because the adapter reads capabilities.outboundMentions.
+export const BRIDGE_CAPABILITIES = Object.freeze({
+  outboundMentions: true, groupDirectory: true, deliveryStatus: true, historyRequest: true,
+  send: true, edit: true, sendMedia: true, sendPoll: true, delete: true, ownMutationEvents: true,
+});
+
+// POST /delete: Baileys revoke of an own group message. A send timeout is 504 outcome "unknown": the
+// revoke may still have gone out, so callers must not treat it as a refusal.
+export function createDeleteHandler({ isConnected, send }) {
+  return async (req, res) => {
+    if (!isConnected()) {
+      return res.status(503).json({ error: 'Not connected to WhatsApp' });
+    }
+    const target = parseDeleteRequest(req.body);
+    if (!target) {
+      return res.status(400).json({ error: 'group chatId and messageId (<=128) are required' });
+    }
+    const { chatId, messageId } = target;
+    try {
+      await send(chatId, { delete: { remoteJid: chatId, id: messageId, fromMe: true } });
+      return res.json({ success: true, messageId });
+    } catch (err) {
+      if (err?.code === 'SEND_TIMEOUT') {
+        return res.status(504).json({ error: err.message, outcome: 'unknown' });
+      }
+      return res.status(500).json({ error: err?.message || String(err) });
+    }
+  };
+}
+
+// proto.Message.ProtocolMessage.Type values (REVOKE is the proto default, so a decoded message may omit it).
+const PROTOCOL_REVOKE = 0;
+const PROTOCOL_MESSAGE_EDIT = 14;
+
+function editedText(edited) {
+  const m = edited || {};
+  return m.conversation || m.extendedTextMessage?.text || m.imageMessage?.caption
+    || m.videoMessage?.caption || m.documentMessage?.caption || '';
+}
+
+function messageTimestampSeconds(ts) {
+  if (typeof ts === 'number' && Number.isFinite(ts)) return ts;
+  if (ts && typeof ts.toNumber === 'function') return ts.toNumber();
+  return Math.floor(Date.now() / 1000);
+}
+
+// The account's own edit/revoke of its OWN group message, as an observer-only event (never a conversation
+// turn); null for anything else. The target key must be fromMe too: an admin revoking another member's
+// message is fromMe outside but not inside. Edits from another linked device arrive wrapped in
+// editedMessage; disappearing-message groups wrap everything in ephemeralMessage. No messageId on
+// purpose: observers that key rows by messageId must not archive a mutation as a new message.
+export function ownGroupMutationEvent(msg) {
+  const chatId = msg?.key?.remoteJid || '';
+  if (!msg?.key?.fromMe || !GROUP_JID_RE.test(chatId)) return null;
+  let content = unwrapMessageEnvelopes(msg.message || {});
+  if (content.editedMessage?.message) content = unwrapMessageEnvelopes(content.editedMessage.message);
+  const pm = content.protocolMessage;
+  const targetMessageId = pm?.key?.id;
+  if (!pm || pm.key?.fromMe !== true || typeof targetMessageId !== 'string' || !targetMessageId) return null;
+  let ownMutation = null;
+  if (pm.editedMessage || pm.type === PROTOCOL_MESSAGE_EDIT || pm.type === 'MESSAGE_EDIT') ownMutation = 'edit';
+  else if (pm.type == null || pm.type === PROTOCOL_REVOKE || pm.type === 'REVOKE') ownMutation = 'revoke';
+  if (!ownMutation) return null;
+  return {
+    observerOnly: true,
+    ownMutation,
+    chatId,
+    isGroup: true,
+    fromMe: true,
+    targetMessageId,
+    body: ownMutation === 'edit' ? editedText(pm.editedMessage) : '',
+    timestamp: messageTimestampSeconds(msg.messageTimestamp),
+  };
+}
+
+// fromMe group upsert branch: queue an own mutation (bounded like messageQueue); null when msg is not one.
+export function queueOwnGroupMutation(msg, queue, maxSize) {
+  const event = ownGroupMutationEvent(msg);
+  if (!event) return null;
+  queue.push(event);
+  if (queue.length > maxSize) queue.shift();
+  return event;
+}
+
+// History messages worth archiving: skip poll-vote and protocol traffic (encrypted payloads, no text).
+export function isArchivableHistoryMessage(msg) {
+  const keys = Object.keys(msg?.message || {});
+  return keys.length > 0 && !keys.some((k) => k === 'pollUpdateMessage' || k === 'protocolMessage'
+    || k === 'senderKeyDistributionMessage');
+}
+
+// Joined-group directory for GET /groups: ids, subject and participant ids only (no profile data).
+export function summarizeGroups(groupsById) {
+  return Object.values(groupsById || {})
+    .filter((g) => g && typeof g.id === 'string' && g.id.endsWith('@g.us'))
+    .map((g) => ({
+      id: g.id,
+      subject: typeof g.subject === 'string' ? g.subject : '',
+      announce: g.announce === true,
+      participants: (Array.isArray(g.participants) ? g.participants : [])
+        .filter((p) => p && typeof p.id === 'string')
+        .map((p) => ({
+          id: p.id,
+          phoneNumber: typeof p.phoneNumber === 'string' ? p.phoneNumber : null,
+          lid: typeof p.lid === 'string' ? p.lid : null,
+          admin: p.admin === 'admin' || p.admin === 'superadmin' ? p.admin : null,
+        })),
+    }))
+    .sort((a, b) => a.id.localeCompare(b.id));
+}
+
 export function addMentions(payload, mentions) {
   if (payload && Array.isArray(mentions) && mentions.length > 0) {
     payload.mentions = mentions;
