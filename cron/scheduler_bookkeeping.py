@@ -27,7 +27,8 @@ def finish_interrupted_run(job, execution_id, delivery_error):
         except Exception as exc:
             logger.debug('Failed recording delivery_error for interrupted job %s: %s', job['id'], exc, exc_info=True)
     scheduler.finish_execution(execution_id, success=False,
-                               error='Interrupted by gateway shutdown before terminal completion.')
+                               error='Interrupted by gateway shutdown before terminal completion.',
+                               **scheduler.run_delivery_receipt(job, delivery_error))
 
 
 def _classify_delivery_outcome(
@@ -60,10 +61,15 @@ def finish_completed_run(d, fire_owner: Optional[str], execution_id: str, *, rec
     ``cron.scheduler`` facade, which is where tests and the receipt-recovery path patch them."""
     from cron import scheduler
     job = d.job
-    if not d.should_deliver and job.get("last_delivery_queued"):
+    # A run that delivers nothing must not leave the previous run's receipts looking current (fork #47).
+    stale = {key: None for key in ("last_delivery_queued", "last_delivery_message_ids") if job.get(key)}
+    if not d.should_deliver and stale:
         from cron.jobs import update_job
-        update_job(job["id"], {"last_delivery_queued": None})
-        job["last_delivery_queued"] = None
+        update_job(job["id"], stale)
+        job.update(stale)
+    if d.success and d.should_deliver and not d.delivery_error:  # delivered: a returning refusal is news again
+        scheduler.clear_refusal_notice(job)
+    job.pop("_tool_refusals", None)
     mark_kwargs: dict = {"delivery_error": d.delivery_error}
     from cron.scheduler_authority import journal_path
     journal = journal_path(job['id'], execution_id)
@@ -101,7 +107,8 @@ def finish_completed_run(d, fire_owner: Optional[str], execution_id: str, *, rec
     if fire_owner is not None and not marked:
         scheduler.finish_execution(
             execution_id, success=False,
-            error="Fire claim ownership lost before terminal completion.")
+            error="Fire claim ownership lost before terminal completion.",
+            **scheduler.run_delivery_receipt(job, d.delivery_error))
         return True
     delivery_outcome = _classify_delivery_outcome(
         delivery_error=d.delivery_error,
@@ -133,8 +140,10 @@ def finish_completed_run(d, fire_owner: Optional[str], execution_id: str, *, rec
     from functools import partial
     from cron.executions import FIRER_FINISHED_STATES, get_execution, recover_receipted_execution
     finish = partial(recover_receipted_execution, job_id=job['id']) if recovered else scheduler.finish_execution
+    # recover_receipted_execution (owner lost) does not take the fork's delivery_* receipt columns.
+    receipt = {} if recovered else scheduler.run_delivery_receipt(job, d.delivery_error)
     finished = finish(
-        execution_id, success=d.success, error=d.error, delivery_outcome=delivery_outcome)
+        execution_id, success=d.success, error=d.error, delivery_outcome=delivery_outcome, **receipt)
     if recovered and finished is None:
         current = get_execution(execution_id)
         # A live foreign firer still owns this row. Keep its only recovery link until settlement.

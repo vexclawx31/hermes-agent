@@ -61,5 +61,6 @@ async def handle_update_job(adapter, request: web.Request) -> web.Response:
     cron_update = facade._cron_update
     if cron_update is None:
         return web.json_response({"error": "Cron module not available"}, status=501)
-    return job_response(adapter, lambda jid: cron_update(jid, sanitized), job_id, notify=True,
+    stamp = {"last_changed_by": {"platform": "api_server", "user_id": ""}}  # fork: read by cron/job_trust.py
+    return job_response(adapter, lambda jid: cron_update(jid, {**sanitized, **stamp}), job_id, notify=True,
                         invalid_input=ValueError)

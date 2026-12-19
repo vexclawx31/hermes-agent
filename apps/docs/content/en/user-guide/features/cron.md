@@ -105,6 +105,25 @@ Every morning at 9am, check Hacker News for AI news and send me a summary on Tel
 
 Hermes will use the unified `cronjob_manage` tool internally.
 
+## Create/edit-time dry run ("this won't work because…")
+
+When the agent creates or updates a job with the `cronjob` tool, the tool dry-runs the checks the job will meet in a
+scheduled run, against the stored job: the skills and delivery checks below, toolsets the job asks for that scheduled
+runs never get (`messaging`, `clarify`, `cronjob` unless `cron.allow_agent_scheduling`, and `agent.disabled_toolsets`),
+and the plugins' own permission checks through the `cron_job_preflight` hook. Problems come back as `wont_work`
+(plain sentences) plus a `tell_requester` instruction, so the agent tells the person right away instead of the first
+run failing quietly. Each check fails open.
+
+**Who changed it.** Every edit and every manual `run` through the `cronjob` tool records `last_changed_by`: the bound
+session's platform and user, `cron` from inside a scheduled run, or `local` with no bound session (the operator's CLI;
+the ambient environment never counts). The HTTP API's `PATCH /api/jobs/{id}` records `api_server`. A plugin that
+trusts a job because of who created it can tell when someone else changed or ran it.
+
+**`context_from` stays with one person.** A job can read the latest output of another job only when both belong to the
+same person (creator and last changer; jobs made only by the operator are free). Creating or editing such a reference
+to someone else's job is refused, and at run time another person's output is left out and counted as a refusal
+(`cron/job_trust.py`).
+
 ## Pre-dispatch configuration validation
 
 Before constructing any agent machinery for a scheduled run, the scheduler
@@ -555,6 +574,36 @@ Inspect recent attempts with `hermes cron runs [job-id] --limit 20` (alias:
 (`delivery=delivered`, `NOT delivered`, `nothing sent`, …). Terminal history is bounded; active attempts are never pruned. The
 ledger is included in quick backups.
 
+Each attempt has its own execution id, created once when the run is claimed
+(32 hex characters, time-prefixed so ids sort by creation time). Its row keeps
+that run's own delivery receipt: the delivery outcome (`delivered`, `queued`,
+`failed`, `suppressed`, `suppressed_acked` or `not_configured`), the targets it
+resolved (`platform:chat_id[:thread_id]`, named after the lane actually used, so
+a newly opened thread shows its thread id and an in-channel post shows none;
+the message ids use the same names), the provider message ids each target
+posted, and the delivery error (redacted, at most 500 characters) when one
+failed, so the next run does not overwrite it. `hermes cron runs --id
+<execution-id>` shows one attempt. The agent sees its own ids on one prompt
+line, `[Cron run: job_id <job-id>, execution_id <execution-id>]`.
+
+Notes on what the receipt covers:
+
+- `delivery_targets` lists every target the delivery resolved, including ones
+  that were then skipped (warning notifications suppressed for that platform,
+  or refused by outbound policy). A target with no message ids was not posted
+  to; the delivery error names a refused one.
+- The receipt describes the last delivery the run made. For a run that crashed
+  (raised out of the agent run), that is the failure notice, sent through
+  `failure_deliver` when the job sets one, not the output. The private notice
+  about a silent run after a tool refusal is not the job's delivery and is not
+  recorded on the receipt.
+
+```text
+001a1ac08a6e23e3e2de964db4171b95  completed  delivery=delivered  job=a1b2c3  source=builtin  2026-11-05T09:00:01+01:00
+    target: slack:C0123456789
+    message ids: slack:C0123456789=1762329601.000200
+```
+
 Scheduled attempts also record their exact scheduled instant, separately from
 the time they were claimed. If an old `jobs.json` snapshot re-arms an occurrence
 that the retained ledger records as completed, Hermes skips that replay and
@@ -943,6 +992,15 @@ in `hermes cron list`:
 ⚠ Delivery UNVERIFIED: adapter acked slack:C0123456 without message_id/raw_response
 ```
 
+Each run also records the provider message IDs it put on screen, per target, as
+`last_delivery_message_ids` (for example
+`{"whatsapp:120363000000000000@g.us": ["3EB0..."]}`), from the live and the
+standalone lane alike, including the chunks of a send that failed partway. The
+`cronjob` tool shows it, so an agent can find and read back what its job posted.
+On WhatsApp, a standalone send to a group also fires the adapter's outbound
+`whatsapp_transport_event` (`direction="outbound"`), so an archive plugin keeps
+the agent's own cron posts as it keeps its live replies.
+
 and in `hermes cron doctor` as `last delivery unverified (...)`. The marker is
 cleared by the next run that delivers with evidence. An empty payload (no text
 and no media) is never handed to an adapter; it fails closed and is reported in
@@ -1076,6 +1134,17 @@ Otherwise, report the issue.
 A whole reply that is a damaged marker also stays silent: one dropped, extra, swapped or wrong letter (`[SLENT]`, `[SLIENT]`), a missing closing bracket, padding or invisible characters inside the brackets, code formatting (`` `[SILENT]` ``), or a reply cut off mid-marker (`[`, `[SIL`). A reply with any other words in it (`[SLENT] extra words`) or a different bracketed word (`[URGENT]`, `[SILVER]`) is delivered.
 
 Failed jobs always deliver regardless of the `[SILENT]` marker — only successful runs can be silenced. For quiet monitoring jobs, prompt the agent to reply with only `[SILENT]` when there is nothing to report.
+
+**Silent after a refusal: the owner is told, privately.** When a tool was refused during the run (a permission,
+access or approval check said no) and the run then ends `[SILENT]` or empty, the scheduler sends one plain line saying
+which tool was refused, why, and that the job or its permissions need changing. It goes to the chat the job was
+created in only when that is a direct chat (`origin.chat_type: dm`, recorded at creation; for older jobs a WhatsApp
+user or a Slack DM), else to `failure_deliver`, else only to the log: never to a group or the delivery target. The
+same refusals are reported once (`last_refusal_notice`); a normal delivery clears that. The notice doesn't count as
+the job's delivery (its receipts are kept). A tool result counts as a refusal when its JSON says `"refused": true` (the
+contract for tools and plugins), `"status": "blocked"` with an `error` and no `"ok": true` (approval and guardrail
+blocks, such as a dangerous command under `approvals.cron_mode: deny`), or a `pre_tool_call` plugin veto
+(`tools/tool_refusals.py`).
 
 ### Declaring a failed run
 

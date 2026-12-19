@@ -63,6 +63,8 @@ def record_discarded_result(job: dict[str, Any], execution_id: str) -> None:
     from cron import scheduler
 
     error = "Fire claim ownership lost; stale result was discarded."
-    record = finish_lost_execution(execution_id, error)
+    # Whatever this run already sent stays on its receipt, even though its result is discarded.
+    from cron.scheduler_delivery_receipts import run_delivery_receipt
+    record = finish_lost_execution(execution_id, error, **run_delivery_receipt(job))
     if not (record and record.get("status") == "cancelled"):
         scheduler._upsert_incident_for_failure(job, error)

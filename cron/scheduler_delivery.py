@@ -21,6 +21,9 @@ from gateway.inbound_reply_context import record_cron_delivery, recording_cron_d
 from gateway.outbound.targets import unknown_platform_error
 from gateway.session_context import mask_session_context
 from cron import inbox as _inbox
+from cron.scheduler_delivery_outbound import _open_continuable_cron_thread, authorize_cron_send
+from cron.scheduler_delivery_receipts import (_adopt_queued_receipt, _begin_delivery_receipt,
+    _note_actual_target, _note_delivered_message_ids, _record_delivery_verification)
 
 
 # Log-record parity with the origin module.
@@ -258,29 +261,6 @@ def _maybe_mirror_cron_delivery(
 # types every supergroup "group") keep the parent channel/room's "group" — a seed on the wrong slot
 # is a row no reply ever resolves to (#111896, #112918).
 _THREAD_REPLY_CHAT_TYPE = {"slack": "group", "matrix": "group", "telegram": "group"}
-
-
-def _open_continuable_cron_thread(job: dict, adapter, chat_id: str, loop) -> Optional[str]:
-    """Open a thread for a continuable cron job via ``adapter.create_handoff_thread``. Returns the
-    thread_id, or ``None`` (no thread primitive / failed) = caller falls back to the DM mirror."""
-    create_thread = getattr(adapter, "create_handoff_thread", None)
-    if not callable(create_thread) or loop is None:
-        return None
-    thread_name = f"Hermes — {_cron_display_name(job)}"
-    try:
-        from agent.async_utils import safe_schedule_threadsafe
-        coro = create_thread(str(chat_id), thread_name)
-        future = safe_schedule_threadsafe(coro, loop)  # type: ignore[arg-type]
-        if future is None:
-            return None
-        new_thread_id = future.result(timeout=30)
-        return str(new_thread_id) if new_thread_id else None
-    except Exception as e:
-        logger.debug(
-            "Job '%s': create_handoff_thread failed on %s — falling back to "
-            "DM-session mirror: %s",
-            job.get("id", "?"), getattr(adapter, "name", "?"), e)
-        return None
 
 
 def _seed_cron_session(
@@ -619,21 +599,8 @@ def cron_delivery_targets() -> list[dict]:
     return targets
 
 
-def _origin_thread_is_stale(origin: dict) -> bool:
-    """True when a Slack origin's thread is a stale creation-turn artifact. Thread-per-message
-    Slack stamps each top-level message id as the session thread (a KEY, not a location); old jobs
-    carry it as ``origin.thread_id``. Heuristic: if the origin chat IS the Slack home chat, the
-    pinned thread is that artifact and delivery goes top-level (or to the home target's thread)."""
-    if str(origin.get("platform") or "").lower() != "slack" or not origin.get("thread_id"):
-        return False
-    home_chat = _get_home_target_chat_id("slack")
-    return bool(home_chat) and str(origin.get("chat_id")) == str(home_chat)
-
-
 def _origin_delivery_thread(origin: dict):
-    """The thread a deliver=origin job should use, stale stamps dropped."""
-    if _origin_thread_is_stale(origin):
-        return _get_home_target_thread_id("slack") or None
+    """Preserve the trusted thread captured with a ``deliver=origin`` job."""
     return origin.get("thread_id")
 
 
@@ -715,17 +682,6 @@ def _resolve_single_delivery_target(
             if skipped is not None:
                 skipped.append(f"delivery target '{deliver_value}' skipped: {resolution_error}")
             return None
-        # Chat-only target on the origin chat adopts the origin lane where it is a durable place
-        # (Telegram topic, Slack thread); Matrix/Mattermost threads are per-message ids -> top-level.
-        if (
-            thread_id is None and platform_key in ("telegram", "slack")
-            and origin
-            and str(origin.get("platform") or "").lower() == platform_key
-            and str(origin.get("chat_id")) == str(chat_id)
-            and origin.get("thread_id")
-            and not _origin_thread_is_stale(origin)
-        ):
-            thread_id = origin.get("thread_id")
         return {
             "platform": platform_name,
             "chat_id": chat_id,
@@ -1120,29 +1076,6 @@ def _cron_delivery_notify_enabled(cfg: Optional[dict]) -> bool:
         return not isinstance(delivery_cfg, dict) or delivery_cfg.get("notify", True) is not False
     except Exception:
         return True
-
-
-def _record_delivery_verification(job: dict, unverified_targets: list) -> None:
-    """Persist targets acked without evidence, queued Bot Chat receipts and which execution
-    failed to reach any target, so a later manual run cannot inherit that result. Never raises."""
-    new_value = list(unverified_targets) or None
-    queued = {target: receipt for target, receipt in
-              job.get("_bot_chat_delivery_receipts", {}).items()
-              if receipt["status"] in ("queued", "claimed")} or None
-    reached_none = job.pop("_delivery_reached_none", None) or None
-    values = {key: value for key, value in {
-        "last_delivery_unverified": new_value, "last_delivery_queued": queued,
-        "last_delivery_reached_none": reached_none,
-        "last_delivery_reached_none_execution_id": job.get("execution_id") if reached_none else None,
-    }.items() if (job.get(key) or None) != value}
-    if not values:
-        return
-    job.update(values)
-    try:
-        from cron.jobs import update_job
-        update_job(job["id"], values)
-    except Exception as exc:  # pragma: no cover - defensive
-        logger.debug("Job '%s': could not record delivery verification: %s", job.get("id"), exc)
 
 
 @dataclass
@@ -1597,6 +1530,7 @@ def _deliver_via_live_adapter(
                 route_thread_id if route_thread_id is not None else "-",
                 delivered_message_id if delivered_message_id is not None else "-")
             delivered = True
+            _note_delivered_message_ids(job, t.where, [delivered_message_id])
             _seed_live_delivery_sessions(t, delivered_message_id)
     except Exception as e:
         err_msg = f"live adapter delivery to {t.where} failed: {e}"
@@ -1618,6 +1552,10 @@ def _deliver_standalone(
         delivery_errors.extend(target_errors)
         return
     result, err = _standalone_send(t, content, media_files)
+    from gateway.outbound.send import result_message_ids
+    # Also on a failed result: messages a partial send already put on screen stay on record.
+    sent_ids = result_message_ids(result)
+    _note_delivered_message_ids(job, t.where, sent_ids)
     partial = False
     if err is None and result and result.get("error"):
         # Not inside an except block — the error comes from the result dict, no traceback.
@@ -1655,7 +1593,8 @@ def _deliver_standalone(
         msg = f"delivery warning: {_w} (target {t.where})"
         logger.error("Job '%s': %s", job["id"], msg)
         delivery_errors.append(msg)
-    logger.info("Job '%s': delivered to %s:%s", job["id"], t.platform_name, t.chat_id)
+    logger.info("Job '%s': delivered to %s:%s via standalone message_id=%s", job["id"], t.platform_name, t.chat_id,
+                ",".join(sent_ids) or "-")
     record_cron_delivery(t.platform_name, t.chat_id, content.strip(), result)  # replies to ANY chunk framed
     # Thread seeding only happens on the live lane, so no thread_seeded gate applies here.
     _maybe_mirror_cron_delivery(
@@ -1761,6 +1700,8 @@ def _prepare_target_delivery(
         # topic the user named explicitly must not count as the origin's.
         and (not thread_id or (
             origin_target and _origin_thread_is(job, thread_id) and _fresh_thread_overrides_origin_topic(pconfig)))
+        # Opening the thread posts a seed message: the outbound policy decides it before anything is sent.
+        and not authorize_cron_send(job, target, platform_name, chat_id, None, f"Hermes — {_cron_display_name(job)}")
     ):
         opened_thread_id = _open_continuable_cron_thread(
             job, runtime_adapter, chat_id, loop) or None
@@ -1820,10 +1761,8 @@ def _deliver_result(
     running) the live adapter is tried first (E2EE rooms can't use the standalone HTTP path), then
     standalone fallback. ``for_failure=True`` routes failure-category notices through the job's
     ``failure_deliver`` override when present (NS-788). Returns None on success, else an error."""
-    job.pop("_bot_chat_delivery_receipts", None)
-    job.pop("_notification_all_targets_suppressed", None)
     skipped: list = []
-    targets = _resolve_delivery_targets(job, for_failure=for_failure, skipped=skipped)
+    targets = _begin_delivery_receipt(job, _resolve_delivery_targets(job, for_failure=for_failure, skipped=skipped))
     if not targets:
         job["_delivery_reached_none"] = (
             outcome := _unresolved_delivery_outcome(job, for_failure, skipped)) is not None
@@ -1849,6 +1788,7 @@ def _deliver_result(
         from cron.jobs import get_job
         refreshed = get_job(job["id"]) or {}
         job["last_delivery_queued"] = refreshed.get("last_delivery_queued")
+        _adopt_queued_receipt(job, delivery_status)  # this send's own receipt, never the job record's
         return error
 
     from gateway.config import load_gateway_config
@@ -1965,7 +1905,12 @@ def _deliver_result(
             job, target, adapters=adapters, loop=loop, config=config,
             notify_delivery=notify_delivery,
             mirror_enabled=mirror_enabled, mirror_text=mirror_text, delivery_errors=delivery_errors)
+        _note_actual_target(job, target, t)
         if t is None:
+            continue
+        # Outbound policy before either lane. A refusal is a delivery error for this target only.
+        if policy_denial := authorize_cron_send(job, target, t.platform_name, t.chat_id, t.thread_id, cleaned_delivery_content):
+            _note_target_error(job, f"{t.where}: {policy_denial}", delivery_errors)
             continue
         t.force_document = "[[as_document]]" in content  # the job output, never the wrapped job name
         t.run_session_id = None if for_failure else job.get("_run_session_id")  # a notice is not the run's text

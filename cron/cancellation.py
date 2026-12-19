@@ -187,7 +187,7 @@ def finish_cancelled_run(job: dict[str, Any], execution_id: str, fire_owner: Opt
     scheduler.finish_execution(execution_id, success=False, error=reason, cancelled=True)
 
 
-def finish_lost_execution(execution_id: str, error: str) -> Optional[dict[str, Any]]:
+def finish_lost_execution(execution_id: str, error: str, **receipt: Any) -> Optional[dict[str, Any]]:
     """Close an attempt whose fire claim vanished. Removing a job mid-run cancels it AND drops the
     claim, so a run that finds its claim gone books the operator's ``cancelled`` (with the reason)
     when a cancel marker is waiting, and ``failed`` with ``error`` only for a real claim loss."""
@@ -195,8 +195,9 @@ def finish_lost_execution(execution_id: str, error: str) -> Optional[dict[str, A
 
     if cancel_requested(execution_id):
         return scheduler.finish_execution(
-            execution_id, success=False, error=CancelRequest(execution_id).reason, cancelled=True)
-    return scheduler.finish_execution(execution_id, success=False, error=error)
+            execution_id, success=False, error=CancelRequest(execution_id).reason, cancelled=True, **receipt)
+    # ``receipt``: the run's own delivery receipt (fork, cron/scheduler_delivery_receipts.py).
+    return scheduler.finish_execution(execution_id, success=False, error=error, **receipt)
 
 
 def run_job_unless_cancelled(run_job, job, run_kwargs, teardown, fence, execution_id, fire_owner):
