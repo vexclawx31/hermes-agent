@@ -4,6 +4,7 @@ import sqlite3
 
 import pytest
 
+from persistence.core.errors import PermanentStoreError
 from persistence.sqlite._schema_ddl import SCHEMA_VERSION
 
 
@@ -31,6 +32,7 @@ def _version(home):
 def host(tmp_path, monkeypatch):
     root = tmp_path / ".hermes"
     homes = {name: _agent(root, name) for name in ("default", "dumx", "alex")}
+    monkeypatch.setattr("hermes_cli.profiles._get_default_hermes_home", lambda: root)
 
     def run_as(name):
         monkeypatch.setattr("hermes_constants.get_process_hermes_home", lambda: homes[name])
@@ -46,7 +48,7 @@ def _open(home):
 @pytest.mark.parametrize("me, other", [("dumx", "alex"), ("dumx", "default"), ("default", "alex")])
 def test_another_agents_database_is_never_upgraded(host, me, other):
     homes = host(me)
-    with pytest.raises(sqlite3.OperationalError, match="belongs to another standalone agent"):
+    with pytest.raises(PermanentStoreError, match="belongs to another standalone agent"):
         _open(homes[other])
     assert _version(homes[other]) == 32
 
@@ -64,6 +66,7 @@ def test_an_agent_upgrades_its_own_database_and_may_write_one_already_on_this_ve
 def test_profiles_the_host_serves_are_still_upgraded_by_it(tmp_path, monkeypatch):
     root = tmp_path / ".hermes"
     host_home, served = _agent(root, "default"), _agent(root, "helper", standalone=False)
+    monkeypatch.setattr("hermes_cli.profiles._get_default_hermes_home", lambda: root)
     monkeypatch.setattr("hermes_constants.get_process_hermes_home", lambda: host_home)
     _open(served)
     assert _version(served) == SCHEMA_VERSION
