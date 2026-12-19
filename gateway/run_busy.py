@@ -172,10 +172,10 @@ class GatewayBusySessionMixin:
         runs as "member" with no id (:func:`gateway.session_context.turn_sender_vars`) and stores no trusted
         sender, instead of coming back with the opener's role and id. The opener's own leftover keeps them.
         *unattributed* marks it regardless (interrupt text requeued before the turn's sender was downgraded)."""
-        from gateway.session_context import turn_sender_hook_kwargs
+        from gateway.session_context import turn_sender_is
         prompt, pinned_source = self._pinned_channel_inputs(session_key, None, source, internal=True)
         event = MessageEvent(text=text, source=pinned_source, channel_prompt=prompt)
-        if unattributed or turn_sender_hook_kwargs()["sender_id"] != str(getattr(source, "user_id", None) or ""):
+        if unattributed or not turn_sender_is(source):
             event._mixed_senders = True
         return event
 

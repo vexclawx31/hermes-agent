@@ -27,6 +27,17 @@ def _identity(value: Any) -> Optional[Identity]:
     return platform, user
 
 
+# Principals that are not a person and carry no user id by design: a scheduled run changing a job, the HTTP API.
+_PRINCIPALS_WITHOUT_A_USER = frozenset({"cron", "api_server"})
+
+
+def _unknown(who: Optional[Identity]) -> bool:
+    """A chat identity with no user: a job made or changed by a turn that was not one known person's request
+    (another sender's text folded in, interrupt text, a gateway-made turn). Every such identity on a platform
+    looks the same, so it must never match another: it belongs to nobody."""
+    return who is not None and not who[1] and who[0] not in _PRINCIPALS_WITHOUT_A_USER
+
+
 def creator(job: dict) -> Optional[Identity]:
     """The chat identity that created ``job``; None for an operator-made job."""
     return _identity(job.get("origin"))
@@ -48,10 +59,14 @@ def may_read_output(reader: dict, source: dict) -> bool:
     if not readers:
         return True  # made and changed only by the operator
     owners = people(source)
+    if any(_unknown(who) for who in readers | owners):
+        return False  # nobody's job reads no other job, and no other job reads it
     return len(owners) == 1 and readers == owners
 
 
 def actor_may_reference(actor: dict, source: dict) -> bool:
     """At create/update time: may this actor point a job's ``context_from`` at ``source``?"""
     who = _identity(actor)
+    if _unknown(who):
+        return False
     return who is None or people(source) == {who}

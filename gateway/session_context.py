@@ -266,6 +266,40 @@ def rebind_turn_sender(sender_role: str = "", sender_id: str = "") -> None:
         holder.sender_id = str(sender_id or "")
 
 
+def event_has_no_human_sender(event: Any) -> bool:
+    """True for a turn the gateway or a plugin made itself: ``internal`` (a wake after a background job, a
+    notice, a restart resume, a plugin-authored message), a heartbeat, or a prompt the gateway routes like the
+    chat's own (``_synthetic``: a goal continuation, a loop prompt). It goes to the chat it belongs to and is
+    authorized by that chat's source, but no person typed it: the source's user is not its sender, its author
+    or its requester, and an earlier turn's person is not either."""
+    if event is None:
+        return False
+    return (getattr(event, "internal", False) is True or getattr(event, "_synthetic", False) is True
+            or bool(getattr(event, "_heartbeat_session_id", None)))
+
+
+def turn_requester_id() -> str | None:
+    """The id of the one person whose request the bound turn is, for crediting what the turn creates (a
+    scheduled job's creator): the turn's CURRENT trusted sender, never the turn's opener. ``""`` when the turn
+    has no single known requester: another sender's text was folded in, interrupt text of unknown origin
+    joined, or nobody typed it (a gateway-made turn, see :func:`event_has_no_human_sender`). ``None`` when no
+    gateway turn is bound here at all (CLI, a process-env session), where callers keep their own rule."""
+    holder = _TURN_SENDER.get()
+    return holder.sender_id if isinstance(holder, _TurnSender) else None
+
+
+def turn_sender_is(source: Any) -> bool:
+    """Whether the bound turn's trusted sender is still positively *source*'s user: a non-empty id that
+    equals the source's, and the same role. Anything else (no turn bound, an id cleared by a fold or an
+    interrupt, a source without an id, a role that no longer agrees) is not."""
+    holder = _TURN_SENDER.get()
+    if not isinstance(holder, _TurnSender) or not holder.sender_id:
+        return False
+    role = str(getattr(source, "sender_role", None) or "")
+    return (holder.sender_id == str(getattr(source, "user_id", None) or "")
+            and holder.role == (role if role in _SENDER_ROLES else ""))
+
+
 def _downgrade(holder: "_TurnSender") -> None:
     holder.role, holder.sender_id = ("member" if holder.role else ""), ""
 
@@ -314,7 +348,8 @@ def turn_sender_vars(context: Any, event: Any = None, source: Any = None) -> dic
     sender_id = str(source.user_id) if getattr(source, "user_id", None) else ""
     if event is not None and event_plugin_author(event) is not None:
         role = sender_id = ""
-    elif event is not None and getattr(event, "_mixed_senders", False):
+    elif event is not None and (getattr(event, "_mixed_senders", False) or event_has_no_human_sender(event)):
+        # Mixed senders, or a turn nobody typed: never the source user's authority.
         role, sender_id = ("member" if role else ""), ""
     return {"sender_role": role, "sender_id": sender_id}
 
