@@ -53,6 +53,28 @@ def test_another_agents_database_is_never_upgraded(host, me, other):
     assert _version(homes[other]) == 32
 
 
+@pytest.mark.parametrize("config", ["gateway: [broken\n", "- just\n- a list\n", "gateway: yes please\n", None])
+@pytest.mark.parametrize("broken", ["alex", "dumx"])
+def test_an_unreadable_config_is_not_permission_to_upgrade(host, config, broken):
+    """Broken on either side: the other agent's, or this process's own. ``None``: the file cannot be opened."""
+    homes = host("dumx")
+    for name in ("alex", "dumx"):
+        (homes[name] / "config.yaml").write_text("gateway:\n  standalone: false\n", encoding="utf-8")
+    path = homes[broken] / "config.yaml"
+    path.write_text(config or "", encoding="utf-8")
+    if config is None:
+        path.chmod(0)
+    try:
+        with pytest.raises(PermanentStoreError, match="belongs to another standalone agent"):
+            _open(homes["alex"])
+    finally:
+        path.chmod(0o600)
+    assert _version(homes["alex"]) == 32
+    path.write_text("gateway:\n  standalone: false\n", encoding="utf-8")  # repaired: confirmed, so allowed again
+    _open(homes["alex"])
+    assert _version(homes["alex"]) == SCHEMA_VERSION
+
+
 def test_an_agent_upgrades_its_own_database_and_may_write_one_already_on_this_version(host):
     homes = host("dumx")
     _open(homes["dumx"])

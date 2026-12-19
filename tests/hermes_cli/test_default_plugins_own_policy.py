@@ -21,6 +21,17 @@ def test_a_process_that_may_not_install_installs_for_nobody(tmp_path, monkeypatc
     assert default_plugins.fetch_policy(theirs) == policy
 
 
+def test_an_unreadable_own_config_installs_for_nobody_and_stays_owed(tmp_path, monkeypatch):
+    from hermes_cli import default_plugins
+    monkeypatch.delenv("HERMES_DISABLE_LAZY_INSTALLS", raising=False)
+    mine, theirs = _home(tmp_path / "dumx", None), _home(tmp_path / "alex", True)
+    (mine / "config.yaml").write_text("security: [broken\n", encoding="utf-8")
+    monkeypatch.setattr("hermes_constants.get_process_hermes_home", lambda: mine)
+    assert default_plugins.fetch_policy(theirs) == "unreadable"  # owed, so a repaired file is picked up
+    (mine / "config.yaml").write_text("", encoding="utf-8")
+    assert default_plugins.fetch_policy(theirs) == "allowed"
+
+
 def test_the_boot_step_starts_no_installer_for_the_other_profiles(tmp_path, monkeypatch):
     from hermes_cli import default_plugins
     monkeypatch.delenv("HERMES_DISABLE_LAZY_INSTALLS", raising=False)

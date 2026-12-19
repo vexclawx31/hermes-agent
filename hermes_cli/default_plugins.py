@@ -297,12 +297,13 @@ def fetch_policy(home: Path) -> str:
     unreadable config keeps the home owed, so a repaired file is picked up. Read without binding the
     profile: a whole-profile bind at boot would freeze the launch environment before boot sets it up.
 
-    Fork: a process whose OWN profile denies fetching fetches for no other home either. The pass walks every
+    Fork: a process whose OWN profile does not positively allow fetching fetches for no other home either. The pass walks every
     profile on the host, so one upgraded agent would otherwise install plugins into agents still on an older core."""
     if os.environ.get("HERMES_DISABLE_LAZY_INSTALLS", "").strip().lower() in ("1", "true", "yes"):
         return "denied"
     from hermes_constants import get_process_hermes_home
-    return "denied" if _home_fetch_policy(get_process_hermes_home()) == "denied" else _home_fetch_policy(home)
+    own = _home_fetch_policy(get_process_hermes_home())
+    return _home_fetch_policy(home) if own == "allowed" else own
 
 
 def _home_fetch_policy(home: Path) -> str:

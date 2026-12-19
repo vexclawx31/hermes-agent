@@ -1097,11 +1097,30 @@ _parked_default_warned: set[Path] = set()
 
 
 def is_another_agents_home(home: Path) -> bool:
-    """Whether *home* belongs to an agent this process must leave alone (fork): another home, and one of the two is a
-    standalone profile. A standalone agent runs its own release and may still be on an older core."""
+    """Whether *home* belongs to an agent this process must leave alone (fork): another home, unless both are
+    confirmed not standalone. A standalone agent runs its own release and may still be on an older core."""
     from hermes_constants import get_process_hermes_home
     own, other = Path(get_process_hermes_home()).resolve(), Path(home).resolve()
-    return own != other and (profile_is_standalone(other) or profile_is_standalone(own))
+    return own != other and not (_confirmed_not_standalone(other) and _confirmed_not_standalone(own))
+
+
+def _confirmed_not_standalone(home: Path) -> bool:
+    """``profile_is_standalone`` answers False for a config it cannot read, which is right for "may the host serve it"
+    and wrong for "may I write its database": here anything unreadable or malformed is not a confirmation."""
+    if home == _get_default_hermes_home().resolve():
+        return True  # the default profile is the host, whatever its config says
+    from hermes_yaml import safe_load
+    try:  # the file itself: the shared readers turn a malformed document into an empty one
+        config = safe_load((home / "config.yaml").read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        return True
+    except Exception:  # health: allow BLE001 -- any failure to read it leaves the owner unknown
+        logger.warning("Cannot tell whether %s is standalone; leaving its data alone", home.name)
+        return False
+    if config is None:
+        return True
+    gateway = config.get("gateway") if isinstance(config, dict) else "malformed"
+    return gateway is None or isinstance(gateway, dict) and not _standalone_truthy(gateway.get("standalone"))
 
 
 def profiles_to_serve(multiplex: bool, *, include_standalone: bool = False, include_parked: bool = False,
