@@ -758,9 +758,11 @@ class SessionAuthority:
             if waiter is not None and not waiter.done():
                 waiter.set_exception(AuthorityRefusal(reason))
 
-    async def admit_automation(self, adapter, event, identity, replaces=None, fold=None, *, replay=None, coalesce=None):
+    async def admit_automation(self, adapter, event, identity, replaces=None, fold=None, own_origin=False, *, replay=None,
+                               coalesce=None):
         from gateway.session_automation import admit_automation
-        return await admit_automation(self, adapter, event, identity, replaces, fold, replay=replay, coalesce=coalesce)
+        return await admit_automation(self, adapter, event, identity, replaces, fold, own_origin=own_origin,
+                                      replay=replay, coalesce=coalesce)
 
     async def admit_native(self, event, *, after_prepare=None):
         """Await current connector policy, then commit before ACK or scheduling execution."""
@@ -840,7 +842,9 @@ class SessionAuthority:
         from gateway.session_moa_turn import stamp_moa_turn
         stamp_moa_turn(event, payload['native_text_v1'])
         self._require_admission_open()
-        source = restore_native_source(payload)  # no re-hash of the just-captured media on the loop
+        # No re-hash of the just-captured media on the loop. The runner re-derives the adapter's trust
+        # markers, so the reserved session is the one the stamped route names.
+        source = restore_native_source(payload, self.runner)
         from gateway.session_runtime_workers import tracked_write
         ref = self._publish_route(source, *await tracked_write(self, partial(self._reserve_route, source)))
         identity = json.dumps([source.profile, source.platform.value, source.chat_id,
@@ -849,6 +853,8 @@ class SessionAuthority:
         if revision := payload['native_text_v1']['event'].get('edit_revision'):
             request_id += ':edit:' + revision  # an edit is its own input, not a changed replay of the send
         committed = [ref]  # the row's target: the write may retarget a rotated-away reservation
+        from gateway.ingress_identity import hold_pending, settle_pending
+        held = ('messaging:' + identity, request_id)
         # A /retry re-send carries its transcript rewrite: it commits in this admission's own write.
         from gateway import session_retry_admission
         rewrite = session_retry_admission.take(event, authority_persistence(self))
@@ -857,6 +863,7 @@ class SessionAuthority:
             committed[0] = SessionRef(self.profile_id, row.get('target_session_id') or ref.session_id)
             if rewrite is not None and rewrite.applied:
                 rewrite.on_commit()
+            settle_pending(held, event, row['admission_id'] if row['status'] == 'queued' else None)
             return self._admitted(committed[0], event, row)
         from gateway.session_ingress_media import _lease_scope
         if (scope := _lease_scope.get()) is not None:
@@ -864,12 +871,15 @@ class SessionAuthority:
         native_write_started.set(True)  # shielded from here: a cancelled caller may still commit
 
         async def refused(exc):
+            settle_pending(held, event)  # refused: nothing committed for this event
             if getattr(exc, 'reason', None) == 'queue_full':
                 sid = (await authority_persistence(self).aio.call(self._current_owner, ref.session_id)
                        if ref.session_id in self.rotated_owners else ref.session_id)
                 self._wake_full_fifo(SessionRef(self.profile_id, sid))
         raw = getattr(event, 'raw_message', None)
         opted = callable(getattr(type(self.runner._adapter_for_source(source)), 'claim_admission_turn', None))
+        # Held before the write: a drain already looping may claim the row before ``admitted`` runs.
+        hold_pending(self.runner, held, event)
         return await tracked_write(self, partial(
             self._admit_native_write, principal_id='messaging:' + identity, session_id=ref.session_id,
             request_id=request_id, payload=payload, fence=fence, rewrite=rewrite,
@@ -1221,6 +1231,8 @@ class SessionAuthority:
         self.cancel_obligations.discard(admission_id)
         self.native_waiters.discard(admission_id)
         self.take_admission_raw(admission_id)
+        from gateway.ingress_identity import release_admitted
+        release_admitted(admission_id)
         drop_producer_turn(self, admission_id)
         waiter = self.waiters.pop(admission_id, None)
         if waiter is not None and not waiter.done():

@@ -167,7 +167,10 @@ def _validate_native(runner, event, provenance=None, fresh_roles=False):
         # re-check denied what the inbound filter had just accepted (#139199).
         delegated = runner._adapter_flag(
             source.platform, "authorization_is_upstream", runner._adapter_profile_for_source(source))
-    if not runner._is_user_authorized_for_source(source, allow_adapter_delegation=delegated):
+    # The source is the platform event the adapter admitted (or its stored row on replay via
+    # ``check_native_route``), so the live adapter's per-group sender rules are rechecked fresh here.
+    if not runner._is_user_authorized_for_source(
+            source, allow_adapter_delegation=delegated, fresh_group_sender_rules=True):
         _refuse(event, 'permission_denied', 'user_not_authorized')
     for name in ('channel_prompt', 'channel_context', 'reply_anchor_override'):
         if getattr(event, name) is not None and not isinstance(getattr(event, name), str):
@@ -337,12 +340,34 @@ def restore_native_source(payload, runner=None):
     source.is_bot = envelope['source']['is_bot']
     # Private descriptor requests a fresh check, never supplies the verdict.
     source.role_authorized = envelope.get('reauthorize') == 'roles'
-    if 'provenance' in envelope:
-        from gateway.session_ingress_context import callback_runner, restore_provenance
-        runner = runner or callback_runner()
-        if runner is not None:
-            restore_provenance(runner, source, envelope['provenance'])
+    from gateway.session_ingress_context import callback_runner, restore_provenance
+    runner = runner or callback_runner()
+    if 'provenance' in envelope and runner is not None:
+        restore_provenance(runner, source, envelope['provenance'])
+    _reannotate_adapter_trust(runner, source)
     return source
+
+
+def _reannotate_adapter_trust(runner, source):
+    """Re-derive the wire-invisible trust markers (``shared_group``, ``sender_role``) from the
+    answering adapter's own config, never from the payload. The live event carried them when its
+    route was stamped; a source rebuilt without them keys per participant, so admission reserved a
+    per-sender session under the shared route and every drain preflight refused the row
+    (``admission_conflict``) in each trusted group. A trust change between admission and drain
+    re-keys the source and is still refused there."""
+    lookup = getattr(runner, '_adapter_for_source', None)
+    if lookup is None or getattr(source, 'chat_type', '') != 'group':
+        return
+    adapter = lookup(source)
+    annotate = getattr(adapter, 'annotate_group_trust', None)
+    if callable(annotate):
+        # Judged on a copy: trust removed since the marks were set stays removed, and no reader of a shared origin
+        # ever sees it unmarked in between.
+        from copy import copy
+        fresh = copy(source)
+        fresh.shared_group, fresh.sender_role = False, None
+        annotate(fresh)
+        source.shared_group, source.sender_role = fresh.shared_group, fresh.sender_role
 
 
 def restore_native(payload, runner=None):
@@ -376,8 +401,9 @@ def restore_native(payload, runner=None):
         from gateway.session_automation import automation_display_metadata, automation_notification_metadata
         event.metadata.update(automation_notification_metadata(envelope['automation']))
         event.metadata.update(automation_display_metadata(envelope['automation']))
-        from gateway.session_automation import restore_origin
+        from gateway.session_automation import restore_origin, restore_producer_descriptor
         restore_origin(event, envelope['automation'])
+        restore_producer_descriptor(event, envelope['automation'], runner)
     event._restored_native_input = not event.internal and not event.inherit_channel_pin
     return event
 
@@ -394,8 +420,12 @@ async def check_native_route(runner, payload, session_id, available_source, adap
         _validate_native(runner, event, provenance, fresh_roles)
     route = payload['native_text_v1']['route']
     store = runner.session_store
+    # Startup recovery binds the entry's stored origin, rebuilt from disk without the trust markers:
+    # key a copy carrying the adapter's own verdict, as the restored event is.
+    available = copy(available_source)
+    _reannotate_adapter_trust(runner, available)
     if (store._generate_session_key(event.source) != route
-            or store._generate_session_key(available_source) != route):
+            or store._generate_session_key(available) != route):
         raise AuthorityRefusal('admission_conflict')
     entry = store.lookup_by_session_key(route)
     if entry is None or entry.session_id != session_id:

@@ -235,6 +235,9 @@ class CanonicalSessionInfo(SessionInventoryFields, OpenModel):
     launch_request: dict[str, JsonValue] | None = None
     # The creator's self-declared client; absent when it sent none. A label, never a grant.
     client: CanonicalClientLabel | None = None
+    # Fork (launch adapter): the caller's provenance label and what `-s` loaded ({loaded, missing}).
+    origin: str | None = None
+    launch_skills: dict[str, list[str]] | None = None
     reasoning_effort: str | None = None
     reasoning_effort_wire: str | None = None
     service_tier: str | None = None

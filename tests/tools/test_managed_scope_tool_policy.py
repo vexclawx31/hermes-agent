@@ -100,7 +100,7 @@ def test_managed_credential_files_reject_master_store(managed_profile):
 
     # The skill-registration path already rejects this file. The managed
     # config path must do the same without dropping an ordinary credential.
-    assert credential_files.register_credential_file("auth.json") is False
+    assert credential_files.register_credential_files(["auth.json"]) == ["auth.json"]  # refused
     assert [m["container_path"] for m in credential_files.get_credential_file_mounts()] == [
         "/root/.hermes/managed-creds.json",
     ]
@@ -153,7 +153,7 @@ def test_a_configured_list_and_a_skill_are_refused_and_allowed_the_same_files(ma
     try:
         configured = {m["container_path"].removeprefix("/root/.hermes/")
                       for m in credential_files.get_credential_file_mounts()}
-        registered = {name for name in names if credential_files.register_credential_file(name)}
+        registered = {name for name in names if not credential_files.register_credential_files([name])}
     finally:
         credential_files.clear_credential_files()
 

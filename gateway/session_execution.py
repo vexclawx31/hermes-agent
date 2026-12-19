@@ -213,7 +213,8 @@ class GatewaySessionAgentMixin:
             skip_context_files=skip_context_files,
             # Keep the persona even with minimal context: soul identity is one small file.
             load_soul_identity=not bool(policy and policy.ignore_rules),
-            skip_memory=bool(policy and policy.ignore_rules),
+            # upstream: ignore_rules policy; fork: per-source memory opt-out (_source_skips_memory)
+            skip_memory=bool(policy and policy.ignore_rules) or bool(getattr(runner, "_source_skips_memory", lambda _s: False)(src)),
             pass_session_id=bool(policy and policy.pass_session_id),
             # A local session's frozen budget (`--run-budget` / its profile's agent.run_budget_seconds);
             # None leaves the agent reading the owner's config, as before.

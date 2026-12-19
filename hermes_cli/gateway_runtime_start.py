@@ -56,6 +56,7 @@ DAEMON_STRIPPED_ENV = (
     "HERMES_KANBAN_CLAIM_LOCK", "HERMES_KANBAN_CLAIM_TTL_SECONDS", "HERMES_KANBAN_GOAL_MODE",
     "HERMES_KANBAN_GOAL_MAX_TURNS", "HERMES_KANBAN_DB", "HERMES_KANBAN_WORKSPACES_ROOT",
     "HERMES_KANBAN_BOARD", "HERMES_TENANT", "HERMES_SESSION_SOURCE_EXPLICIT", "HERMES_TURN_AUTHOR",
+    "HERMES_CHAT_RUN_ID",  # fork: a spawner's run id is its client's alone, never an autostarted gateway's
     # Human-presence/one-shot markers: inherited, every messaging/cron turn would read as attended or -q.
     "HERMES_INTERACTIVE", "HERMES_GATEWAY_SESSION", "HERMES_SINGLE_QUERY_SESSION",
     "HERMES_EPHEMERAL_SYSTEM_PROMPT", "HERMES_PREFILL_MESSAGES_FILE", "HERMES_INFERENCE_PROVIDER",
@@ -148,7 +149,15 @@ def spawn_unmanaged_gateway(profile_home: Path, *, deadline: float, idle_exit: b
     needed (a named profile under a multiplexer), or it exits on the run-side guard.
     ``sessions_only``: with ``idle_exit``, the daemon starts no messaging platform and no cron ticker
     (the dashboard's session relay; ``gateway.run_sessions_only``).
+
+    Fork: refused for a home with ``gateway.managed_runtime: true``; only its supervisor starts it
+    (:mod:`hermes_cli.gateway_runtime_managed`).
     """
+    from hermes_cli.gateway_runtime_managed import (
+        MANAGED_RUNTIME_REASON, home_runtime_is_managed, managed_runtime_detail,
+    )
+    if home_runtime_is_managed(profile_home):
+        raise RuntimeStartError(MANAGED_RUNTIME_REASON, detail=managed_runtime_detail(profile_home))
     from hermes_dir_acl import TOKEN_ELEVATION_TYPE_DEFAULT, process_elevation_type, process_is_elevated
     # Only a split (UAC) token has a normal twin to lock out. With none (UAC off, the built-in
     # Administrator) every window of this user is elevated and attaches to this gateway.

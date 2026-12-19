@@ -170,6 +170,22 @@ def _identity_matches(identity, record, home: Path) -> bool:
     """
     if not isinstance(identity, dict) or identity.get("pid") != record.pid:
         return False
+    # A reported start time must be this PID's live incarnation (a recycled PID never answers for it).
+    reported_start = identity.get("start_time")
+    if reported_start is not None:
+        try:
+            from gateway.status import get_process_start_time, start_time_fingerprints_match
+
+            live_start = get_process_start_time(record.pid)
+            if live_start is None or not start_time_fingerprints_match(reported_start, live_start):
+                return False
+        except Exception:
+            return False
+    # An answer without a served set (a standalone gateway, or one predating the field) is taken as
+    # serving its own profile only when that profile is the one this home belongs to.
+    if not isinstance(identity.get("served_profiles"), list) and identity.get("profile") is not None:
+        if _normalize(str(identity.get("profile"))) != _normalize(profile_name_for_home(home)):
+            return False
     reported = identity.get("hermes_home")
     if not reported:
         return True  # older gateway: PID + a socket keyed by this home is all it can prove
@@ -179,6 +195,15 @@ def _identity_matches(identity, record, home: Path) -> bool:
         return bool(_same_hermes_home(Path(str(reported)), home))
     except Exception:
         return str(reported) == str(home)
+
+
+def _same_home(a: Path | str, b: Path | str) -> bool:
+    from gateway.status import _same_hermes_home
+
+    try:
+        return bool(_same_hermes_home(Path(a), Path(b)))
+    except (OSError, ValueError):
+        return str(a) == str(b)
 
 
 #: A CLI invocation asks this question once per profile (``gateway status`` across N profiles,
@@ -207,15 +232,24 @@ def _probe_host_gateway(wait_for_channel: float) -> Optional[HostGateway]:
     if not hr.record_names_live_owner(record):
         return None
     home = record_home(record)
+    # A live record that says ``multiplex: false`` is a standalone owner: it can never serve another
+    # profile, so nobody needs to wait for its socket to know that (one identify check, no polling).
+    # It still says nothing about WHO it serves, so the served set stays unknown until identify answers.
+    recorded_standalone = getattr(record, "multiplex", None) is False
+
     def _matching_identity():
         identity = _identify(home)
         return identity if _identity_matches(identity, record, home) else None
 
-    identity = poll_until(_matching_identity, max(0.0, wait_for_channel), _CHANNEL_POLL_S)
+    wait = 0.0 if recorded_standalone else max(0.0, wait_for_channel)
+    identity = poll_until(_matching_identity, wait, _CHANNEL_POLL_S)
     if identity is not None:
-        return HostGateway(record.pid, home, _served_from_identity(identity))
+        # A live answer is the better evidence: its own mode wins over the record's flag.
+        live_mode = identity.get("multiplex")
+        standalone = live_mode is False if isinstance(live_mode, bool) else recorded_standalone
+        return HostGateway(record.pid, home, _served_from_identity(identity), standalone=standalone)
     # An owner exists and has not answered: the served set is UNKNOWN, never the record's word.
-    return HostGateway(record.pid, home, (), served_known=False)
+    return HostGateway(record.pid, home, (), served_known=False, standalone=recorded_standalone)
 
 
 def host_gateway(*, wait_for_channel: float = 0.0) -> Optional[HostGateway]:
@@ -344,9 +378,17 @@ def _coexisting_gateways(owner: Optional[HostGateway]):
 
 
 def standalone_attach_decision(our_home: Path, owner: Optional[HostGateway]) -> Optional[HostAttachDecision]:
-    """An opt-out permits coexistence only after every live gateway confirms we are unserved.
+    """A standalone profile starts unless a live MULTIPLEXER has positively said it serves us.
 
-    Shared by the initial attach check and the lock-losing race check.
+    ``None`` for a profile that is not standalone. Shared by ``decide()`` and both host-lock checks.
+
+    Only positive evidence refuses: a peer that answered ``identify`` (PID, start time and home
+    verified), multiplexes, and lists this profile — the "standalone configured, old host not
+    rescanned yet" window (transient 75; the host rescans within 30s). A peer whose served set is
+    UNKNOWN never refuses and is never waited for: at a cold boot every unit starts at once, each
+    finds the others' PID files before their sockets answer, and refusing on "unknown" made every
+    standalone gateway under one OS user exit 75 in lockstep, forever. A standalone peer serves only
+    its own home, and two instances of one home are the per-home PID lock's job, not this one's.
     """
     from hermes_cli.profiles import profile_is_standalone
 
@@ -354,11 +396,11 @@ def standalone_attach_decision(our_home: Path, owner: Optional[HostGateway]) -> 
         return None
     profile = profile_name_for_home(our_home)
     for peer in _coexisting_gateways(owner):
-        if not peer.served_known:
-            return HostAttachDecision(REFUSE, _unknown_served_message(peer, profile), peer, transient=True)
-        if peer.serves(profile):
+        if _same_home(peer.home, our_home):
+            continue  # our own earlier instance: the per-home PID lock and --replace decide that
+        if peer.served_known and not peer.standalone and peer.serves(profile):
             return HostAttachDecision(REFUSE, standalone_rescan_message(profile), peer, transient=True)
-    logger.info("Profile '%s' is standalone by config; starting beside the host multiplexer", profile)
+    logger.info("Profile '%s' is standalone by config; starting beside any other gateway", profile)
     return HostAttachDecision(START, "", owner)
 
 
@@ -375,16 +417,24 @@ def decide(our_home: Path, *, replace: bool = False) -> HostAttachDecision:
         return HostAttachDecision(START, "")
     if gateway is None or gateway.pid == os.getpid() or launched_by_other_tenant(gateway.home, our_home):
         return standalone_attach_decision(our_home, None) or HostAttachDecision(START, "")
+    # A standalone profile never attaches, rescans, waits or replaces the HOST owner (its own
+    # previous instance is replaced through its per-home PID, not here): decided before any of it.
+    standalone = standalone_attach_decision(our_home, gateway)
+    if standalone is not None:
+        return standalone
+    if gateway.standalone and not gateway.serves(profile) and not _same_home(gateway.home, our_home):
+        # The owner published (or answered) multiplex:false: another profile's standalone gateway.
+        # It can never serve us, so asking it to rescan, waiting for its socket, or --replace-ing it
+        # (refused for another profile's owner) would only delay or strand this start.
+        logger.info("The host lock is held by another profile's standalone gateway (%s); "
+                    "starting profile '%s' beside it.", gateway.describe(), profile)
+        return HostAttachDecision(START, "", gateway)
     if replace and (gateway.serves(profile) or not gateway.served_known):
         # An owner known not to serve us is another profile's gateway: replacing it is always refused
         # (_replace_target_belongs_to_other_profile fails closed) and the gateway exits, so on a
         # one-process-per-profile fleet, whose generated units all carry --replace, every unit but
         # the lock holder respawn-storms. Such an owner takes the non-replace path below instead.
         return HostAttachDecision(REPLACE_HOST, "", gateway)
-    if gateway.served_known:
-        standalone = standalone_attach_decision(our_home, gateway)
-        if standalone is not None:
-            return standalone
     if gateway.serves(profile):
         return HostAttachDecision(ATTACH, attach_message(gateway, profile), gateway, transient=True)
     if not gateway.served_known:
@@ -394,9 +444,8 @@ def decide(our_home: Path, *, replace: bool = False) -> HostAttachDecision:
         if waited is None:
             return HostAttachDecision(START, "")
         gateway = waited
-        standalone = standalone_attach_decision(our_home, gateway)
-        if standalone is not None:
-            return standalone
+        if gateway.standalone and not gateway.serves(profile) and not _same_home(gateway.home, our_home):
+            return HostAttachDecision(START, "", gateway)
         if gateway.serves(profile):
             return HostAttachDecision(ATTACH, attach_message(gateway, profile), gateway, transient=True)
     try:

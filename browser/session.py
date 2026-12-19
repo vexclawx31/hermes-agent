@@ -185,6 +185,58 @@ def _bot_desktop_target() -> Optional[tuple[str, dict[str, Any]]]:
                               "extra_args": _bd_browser.SHARED_PROFILE_ARGS}
 
 
+def _configured_executable() -> str:
+    import os
+    from browser.session_cloud import browser_cfg
+    return os.path.expanduser(browser_cfg("executable_path", "", lambda v: str(v or "").strip()))
+
+
+def own_browser_configured() -> bool:
+    """Fork: the agent has its own browser: a persistent profile (``browser.user_data_dir``) and the binary that
+    opens it (``browser.executable_path``)."""
+    from browser.session_cloud import user_data_dir
+    return bool(user_data_dir() and _configured_executable())
+
+
+def _pinned_executable() -> str:
+    """``browser.executable_path`` as a file this process can run ("" when unset). Raises ``RuntimeError`` for one
+    it cannot: nothing else may open that profile instead."""
+    import os
+    pinned = _configured_executable()
+    if not pinned:
+        return ""
+    if not os.path.isfile(pinned):
+        from hermes_platform.resolver import locate_command
+        found = locate_command(pinned).command
+        pinned = found[0] if found else pinned
+    if not (os.path.isfile(pinned) and os.access(pinned, os.X_OK)):
+        raise RuntimeError(f"browser.executable_path ({pinned}) is not a browser this process can run. Fix the path; "
+                           "nothing else is started on browser.user_data_dir.")
+    return pinned
+
+
+def own_browser_env() -> dict:
+    """:func:`build_browser_env` for the operator's own browser on a persistent profile. On macOS the browser
+    looks for the login keychain under ``HOME``; a gateway whose ``HOME`` is the Hermes profile home has none
+    there, and Chrome then starts signed out behind a "Keychain Not Found" dialog. So ``HOME`` / ``USER`` /
+    ``LOGNAME`` are set to those of THIS process's own OS account (the password database entry of its uid, never
+    a value from the environment). It grants no access to the keychain and unlocks nothing. Other platforms:
+    unchanged."""
+    import os
+    import sys
+    env = build_browser_env()
+    if sys.platform != "darwin":
+        return env
+    try:
+        import pwd
+        account = pwd.getpwuid(os.getuid())  # windows-footgun: ok — macOS only, returned above
+    except (ImportError, KeyError, OSError):
+        return env
+    if account.pw_dir and os.path.isdir(account.pw_dir):
+        env.update(HOME=account.pw_dir, USER=account.pw_name, LOGNAME=account.pw_name)
+    return env
+
+
 def _launch_target(cache_key: str) -> tuple[str, dict[str, Any], bool]:
     """``(launcher key, launch kwargs, shared)``. A persistent profile (Bot Desktop, ``browser.user_data_dir``)
     is keyed by its dir so every cache key shares the one Chromium Chromium's singleton allows on it."""
@@ -194,7 +246,11 @@ def _launch_target(cache_key: str) -> tuple[str, dict[str, Any], bool]:
     from browser.session_cloud import user_data_dir
     udd = user_data_dir()
     if udd:
-        return f"profile:{udd}", {"user_data_dir": udd, "ephemeral": False}, True
+        own = {}
+        if pinned := _pinned_executable():
+            # Fork: the operator's own browser, not the packaged Chromium, whose launch flags replace the keychain.
+            own = {"executable": pinned, "env": own_browser_env()}
+        return f"profile:{udd}", {"user_data_dir": udd, "ephemeral": False, **own}, True
     return cache_key, {}, False
 
 

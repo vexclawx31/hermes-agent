@@ -10,6 +10,10 @@ CANONICAL_GATEWAY_PROTOCOL = 'hermes-gateway-v1'
 # Refusal tags for requests that require an active ``session.resume`` subscription on this connection.
 SUBSCRIPTION_REQUIRED = {'field': 'subscription', 'detail': 'resume required'}
 
+# Fork (launch adapter): the request id of a spawner-owned run's submit is ``<run id>-submit``
+# (hermes_cli.gateway_chat_view.run_request_id); every other client's is a random hex id.
+SPAWNER_SUBMIT_SUFFIX = '-submit'
+
 
 @dataclass(frozen=True)
 class SessionActor:
