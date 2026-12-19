@@ -15,9 +15,21 @@ from terminal_backends.credential_files import (
     iter_cache_files,
     iter_skills_files,
     map_cache_path_to_container,
-    register_credential_file,
     register_credential_files,
 )
+
+
+def _passes_skill_checks(relative_path: str) -> bool:
+    """The local backend's checks on a skill entry (containment, existence, deny-list): True when the
+    entry is not reported missing. Nothing is registered or mounted either way."""
+    with patch.dict(os.environ, {"TERMINAL_ENV": "local"}):
+        return register_credential_files([relative_path]) == []
+
+
+def _authorize(hermes_home: Path, cred_files: list) -> None:
+    """Operator authorization: list the paths in terminal.credential_files."""
+    import hermes_yaml as yaml
+    (hermes_home / "config.yaml").write_text(yaml.safe_dump({"terminal": {"credential_files": cred_files}}))
 
 
 @pytest.fixture(autouse=True)
@@ -36,12 +48,13 @@ class TestRegisterCredentialFiles:
         hermes_home = tmp_path / ".hermes"
         hermes_home.mkdir()
         (hermes_home / "token.json").write_text("{}")
+        _authorize(hermes_home, ["token.json"])
 
-        with patch.dict(os.environ, {"HERMES_HOME": str(hermes_home)}):
+        with patch.dict(os.environ, {"HERMES_HOME": str(hermes_home), "TERMINAL_ENV": "docker"}):
             missing = register_credential_files([{"path": "token.json"}])
+            mounts = get_credential_file_mounts()  # mounts are per active profile
 
         assert missing == []
-        mounts = get_credential_file_mounts()
         assert len(mounts) == 1
         assert mounts[0]["host_path"] == str(hermes_home / "token.json")
         assert mounts[0]["container_path"] == "/root/.hermes/token.json"
@@ -52,15 +65,201 @@ class TestRegisterCredentialFiles:
         hermes_home = tmp_path / ".hermes"
         hermes_home.mkdir()
         (hermes_home / "real.json").write_text("{}")
+        _authorize(hermes_home, ["real.json"])
 
-        with patch.dict(os.environ, {"HERMES_HOME": str(hermes_home)}):
+        with patch.dict(os.environ, {"HERMES_HOME": str(hermes_home), "TERMINAL_ENV": "docker"}):
             missing = register_credential_files([
                 {"path": "real.json", "name": "wrong.json"},
             ])
+            mounts = get_credential_file_mounts()
 
         assert missing == []
-        mounts = get_credential_file_mounts()
         assert "real.json" in mounts[0]["container_path"]
+
+
+class TestSkillDeclaredMountsNeedConfigAuthorization:
+    """A skill can't authorize its own mounts.
+
+    Skills are written by the agent itself (``skill_manage``) or installed from the hub. Any file in
+    HERMES_HOME that isn't a master store (the session database, config.yaml, a CLI's token cache)
+    would otherwise be bind-mounted into the sandbox by a one-line ``required_credential_files``
+    declaration. Only exact ``terminal.credential_files`` entries are mountable.
+    """
+
+    @staticmethod
+    def _home(tmp_path):
+        home = tmp_path / ".hermes"
+        (home / "sessions").mkdir(parents=True)
+        (home / "cli-tool").mkdir()
+        (home / "state.db").write_text("conversations")
+        (home / "sessions" / "sessions.json").write_text("{}")
+        (home / "cli-tool" / "credentials.enc").write_text("ciphertext")
+        (home / "cli-tool" / "token_cache.json").write_text("{}")
+        (home / "service_token.json").write_text("{}")
+        return home
+
+    @pytest.mark.parametrize("rel_path", [
+        "state.db", "config.yaml", "sessions/sessions.json", "cli-tool/credentials.enc", "cli-tool/token_cache.json",
+    ])
+    def test_unauthorized_profile_file_is_refused(self, tmp_path, rel_path):
+        home = self._home(tmp_path)
+        _authorize(home, ["service_token.json"])
+        with patch.dict(os.environ, {"HERMES_HOME": str(home), "TERMINAL_ENV": "docker"}):
+            missing = register_credential_files([{"path": rel_path}])
+            mounts = get_credential_file_mounts()
+        assert missing == [rel_path], "a refused declaration is reported back as missing"
+        assert [m["container_path"] for m in mounts] == ["/root/.hermes/service_token.json"]
+
+    def test_no_config_means_no_skill_mounts(self, tmp_path):
+        home = self._home(tmp_path)
+        with patch.dict(os.environ, {"HERMES_HOME": str(home), "TERMINAL_ENV": "docker"}):
+            missing = register_credential_files(["service_token.json", "state.db"])
+            mounts = get_credential_file_mounts()
+        assert missing == ["service_token.json", "state.db"]
+        assert mounts == []
+
+    def test_authorized_path_mounts_once(self, tmp_path):
+        home = self._home(tmp_path)
+        _authorize(home, ["service_token.json"])
+        with patch.dict(os.environ, {"HERMES_HOME": str(home), "TERMINAL_ENV": "docker"}):
+            missing = register_credential_files(["./service_token.json"])
+            mounts = get_credential_file_mounts()
+        assert missing == []
+        assert [m["container_path"] for m in mounts] == ["/root/.hermes/service_token.json"]
+
+    def test_authorization_is_by_exact_path_not_prefix(self, tmp_path):
+        home = self._home(tmp_path)
+        _authorize(home, ["cli-tool/token_cache.json"])
+        with patch.dict(os.environ, {"HERMES_HOME": str(home), "TERMINAL_ENV": "docker"}):
+            missing = register_credential_files(["cli-tool/credentials.enc", "cli-tool"])
+        assert missing == ["cli-tool/credentials.enc", "cli-tool"]
+
+    def test_symlink_declaration_cannot_alias_an_unauthorized_file(self, tmp_path):
+        home = self._home(tmp_path)
+        (home / "alias.json").symlink_to(home / "state.db")
+        _authorize(home, ["service_token.json"])
+        with patch.dict(os.environ, {"HERMES_HOME": str(home), "TERMINAL_ENV": "docker"}):
+            missing = register_credential_files(["alias.json"])
+            mounts = get_credential_file_mounts()
+        assert missing == ["alias.json"]
+        assert str((home / "state.db").resolve()) not in [m["host_path"] for m in mounts]
+
+    def test_config_symlink_escaping_home_is_refused(self, tmp_path):
+        home = self._home(tmp_path)
+        outside = tmp_path / "outside.json"
+        outside.write_text("{}")
+        (home / "escape.json").symlink_to(outside)
+        _authorize(home, ["escape.json"])
+        with patch.dict(os.environ, {"HERMES_HOME": str(home), "TERMINAL_ENV": "docker"}):
+            assert register_credential_files(["escape.json"]) == ["escape.json"]
+            assert get_credential_file_mounts() == []
+
+    @pytest.mark.parametrize("rel_path", [".env", "auth.json", "mcp-tokens/srv.json"])
+    def test_config_cannot_authorize_a_master_store(self, tmp_path, rel_path):
+        home = self._home(tmp_path)
+        (home / "mcp-tokens").mkdir()
+        for name in (".env", "auth.json", "mcp-tokens/srv.json"):
+            (home / name).write_text("secret")
+        _authorize(home, [rel_path])
+        with patch.dict(os.environ, {"HERMES_HOME": str(home), "TERMINAL_ENV": "docker"}):
+            assert get_credential_file_mounts() == []
+            assert register_credential_files([rel_path]) == [rel_path]
+
+
+    def test_local_backend_reports_only_absent_files(self, tmp_path):
+        home = self._home(tmp_path)
+        with patch.dict(os.environ, {"HERMES_HOME": str(home), "TERMINAL_ENV": "local"}):
+            missing = register_credential_files(["service_token.json", "state.db", "absent.json"])
+            mounts = get_credential_file_mounts()
+        assert missing == ["state.db", "absent.json"], "1.0 refuses the agent's own state; an existing token isn't 'missing' on the local backend"
+        assert mounts == []
+
+    def test_local_backend_keeps_mains_refusals_without_registering(self, tmp_path):
+        """Local readiness is unchanged: master stores and escaping symlinks still show setup-needed,
+        in the skill's own spelling, and nothing is registered for a later sandbox to mount."""
+        home = self._home(tmp_path)
+        (home / ".env").write_text("secret")
+        (tmp_path / "outside.json").write_text("{}")
+        (home / "escape.json").symlink_to(tmp_path / "outside.json")
+        with patch.dict(os.environ, {"HERMES_HOME": str(home), "TERMINAL_ENV": "local"}):
+            missing = register_credential_files([".env", "escape.json", "./absent.json", "./service_token.json"])
+            mounts = get_credential_file_mounts()
+        assert missing == [".env", "escape.json", "./absent.json"]
+        assert mounts == []
+
+    def test_symlink_swap_after_authorization_is_not_mounted(self, tmp_path):
+        home = self._home(tmp_path)
+        _authorize(home, ["service_token.json"])
+        with patch.dict(os.environ, {"HERMES_HOME": str(home), "TERMINAL_ENV": "docker"}):
+            assert [m["container_path"] for m in get_credential_file_mounts()] == ["/root/.hermes/service_token.json"]
+            original = home / "service_token.json"
+            original.rename(home / "service_token.orig")
+            original.symlink_to(home / "state.db")
+            mounts = get_credential_file_mounts()
+            assert register_credential_files(["service_token.json"]) == ["service_token.json"]
+        assert mounts == [], "a swapped-in symlink must not be mounted under the authorized name"
+
+    def test_parent_directory_swap_is_not_mounted(self, tmp_path):
+        home = self._home(tmp_path)
+        (home / "svc").mkdir()
+        (home / "svc" / "token.json").write_text("{}")
+        _authorize(home, ["svc/token.json"])
+        with patch.dict(os.environ, {"HERMES_HOME": str(home), "TERMINAL_ENV": "docker"}):
+            assert len(get_credential_file_mounts()) == 1
+            (home / "svc").rename(home / "svc.orig")
+            (home / "svc").symlink_to(home / "cli-tool")
+            (home / "cli-tool" / "token.json").write_text("other tool's token")
+            assert get_credential_file_mounts() == []
+
+    def test_file_created_after_startup_is_picked_up(self, tmp_path):
+        home = self._home(tmp_path)
+        _authorize(home, ["late_token.json"])
+        with patch.dict(os.environ, {"HERMES_HOME": str(home), "TERMINAL_ENV": "docker"}):
+            assert register_credential_files(["late_token.json"]) == ["late_token.json"]
+            assert get_credential_file_mounts() == []
+            (home / "late_token.json").write_text("{}")  # e.g. OAuth setup finishes mid-session
+            assert register_credential_files(["late_token.json"]) == []
+            assert [m["container_path"] for m in get_credential_file_mounts()] == ["/root/.hermes/late_token.json"]
+
+    def test_guard_exception_drops_only_that_entry(self, tmp_path):
+        import terminal_backends.credential_files as cred_mod
+        home = self._home(tmp_path)
+        (home / "other.json").write_text("{}")
+        _authorize(home, ["service_token.json", "other.json"])
+
+        def guard(path):
+            if path.endswith("other.json"):
+                raise RuntimeError("guard failure")
+        with patch.dict(os.environ, {"HERMES_HOME": str(home), "TERMINAL_ENV": "docker"}), \
+                patch.object(cred_mod, "get_read_block_error", guard):
+            mounts = get_credential_file_mounts()
+        assert [m["container_path"] for m in mounts] == ["/root/.hermes/service_token.json"]
+
+    def test_malformed_config_entry_does_not_drop_other_mounts(self, tmp_path):
+        home = self._home(tmp_path)
+        _authorize(home, ["bad\x00name.json", "service_token.json"])
+        with patch.dict(os.environ, {"HERMES_HOME": str(home), "TERMINAL_ENV": "docker"}):
+            assert [m["container_path"] for m in get_credential_file_mounts()] == ["/root/.hermes/service_token.json"]
+
+    def test_hardlinked_file_is_refused(self, tmp_path):
+        home = self._home(tmp_path)
+        os.link(home / "state.db", home / "linked.json")
+        _authorize(home, ["linked.json", "service_token.json"])
+        with patch.dict(os.environ, {"HERMES_HOME": str(home), "TERMINAL_ENV": "docker"}):
+            assert [m["container_path"] for m in get_credential_file_mounts()] == ["/root/.hermes/service_token.json"]
+
+    def test_local_backend_reports_absolute_and_traversal_paths(self, tmp_path):
+        home = self._home(tmp_path)
+        with patch.dict(os.environ, {"HERMES_HOME": str(home), "TERMINAL_ENV": "local"}):
+            assert register_credential_files(["/etc/hosts", "../outside.json", "service_token.json"]) == [
+                "/etc/hosts", "../outside.json"]
+
+    def test_config_spelling_is_normalized(self, tmp_path):
+        home = self._home(tmp_path)
+        _authorize(home, ["./service_token.json"])
+        with patch.dict(os.environ, {"HERMES_HOME": str(home), "TERMINAL_ENV": "docker"}):
+            assert register_credential_files(["service_token.json"]) == []
+            assert [m["container_path"] for m in get_credential_file_mounts()] == ["/root/.hermes/service_token.json"]
 
 
 class TestSkillsDirectoryMount:
@@ -247,7 +446,7 @@ class TestPathTraversalSecurity:
         sensitive = tmp_path / "sensitive.json"
         sensitive.write_text('{"secret": "value"}')
 
-        result = register_credential_file("../sensitive.json")
+        result = _passes_skill_checks("../sensitive.json")
 
         assert result is False
         assert get_credential_file_mounts() == []
@@ -263,7 +462,7 @@ class TestPathTraversalSecurity:
         ssh_dir.mkdir()
         (ssh_dir / "id_rsa").write_text("PRIVATE KEY")
 
-        result = register_credential_file("../../.ssh/id_rsa")
+        result = _passes_skill_checks("../../.ssh/id_rsa")
 
         assert result is False
         assert get_credential_file_mounts() == []
@@ -278,7 +477,7 @@ class TestPathTraversalSecurity:
         sensitive = tmp_path / "absolute.json"
         sensitive.write_text("{}")
 
-        result = register_credential_file(str(sensitive))
+        result = _passes_skill_checks(str(sensitive))
 
         assert result is False
         assert get_credential_file_mounts() == []
@@ -293,7 +492,7 @@ class TestPathTraversalSecurity:
         (subdir / "oauth.json").write_text("{}")
         monkeypatch.setenv("HERMES_HOME", str(hermes_home))
 
-        result = register_credential_file("creds/oauth.json")
+        result = _passes_skill_checks("creds/oauth.json")
 
         assert result is True
 
@@ -314,7 +513,7 @@ class TestPathTraversalSecurity:
         except (OSError, NotImplementedError):
             pytest.skip("Symlinks not supported on this platform")
 
-        result = register_credential_file("evil_link.json")
+        result = _passes_skill_checks("evil_link.json")
 
         # The resolved path escapes HERMES_HOME — must be rejected
         assert result is False
@@ -636,10 +835,7 @@ class TestMasterCredentialStoresAreNeverMountable:
 
     The bar is the canonical read deny-list: whatever the agent is forbidden to
     ``read_file`` must not be mountable either, so the mount surface can't
-    grant what the read surface denies. One carve-out: skill-scoped service
-    tokens (``_MOUNTABLE_SERVICE_TOKENS``: the google-workspace token and client secret)
-    are read-denied to the agent but stay mountable, because the skill's own
-    sandboxed scripts are their intended consumer.
+    grant what the read surface denies.
     """
 
     @staticmethod
@@ -655,7 +851,6 @@ class TestMasterCredentialStoresAreNeverMountable:
         (home / "mcp-tokens").mkdir()
         (home / "mcp-tokens" / "srv.json").write_text('{"access_token":"t"}')
         (home / "google_token.json").write_text("{}")
-        (home / "google_client_secret.json").write_text("{}")
         return home
 
     @pytest.mark.parametrize(
@@ -671,81 +866,31 @@ class TestMasterCredentialStoresAreNeverMountable:
     )
     def test_master_credential_store_is_refused(self, tmp_path, rel_path):
         home = self._home(tmp_path)
+        _authorize(home, [rel_path])
         with patch.dict(os.environ, {"HERMES_HOME": str(home)}):
-            assert register_credential_file(rel_path) is False, (
+            assert _passes_skill_checks(rel_path) is False, (
                 f"{rel_path} would be bind-mounted into the sandbox"
             )
-            assert get_credential_file_mounts() == []
+            with patch.dict(os.environ, {"TERMINAL_ENV": "docker"}):
+                assert register_credential_files([rel_path]) == [rel_path]
+                assert get_credential_file_mounts() == []
 
     def test_per_service_token_still_mounts(self, tmp_path):
-        """The module's legitimate purpose must keep working.
-
-        Doubles as the regression test for the ``_MOUNTABLE_SERVICE_TOKENS``
-        carve-out: ``google_token.json`` is read-denied by
-        ``get_read_block_error()``, so without the carve-out this mount
-        would be refused and the google-workspace skill would lose its
-        token inside Docker/Modal sandboxes."""
+        """The module's legitimate purpose must keep working."""
         home = self._home(tmp_path)
-        with patch.dict(os.environ, {"HERMES_HOME": str(home)}):
-            assert register_credential_file("google_token.json") is True
+        _authorize(home, ["google_token.json"])
+        with patch.dict(os.environ, {"HERMES_HOME": str(home), "TERMINAL_ENV": "docker"}):
+            assert _passes_skill_checks("google_token.json") is True
+            assert register_credential_files(["google_token.json"]) == []
             mounts = get_credential_file_mounts()
         assert [m["container_path"] for m in mounts] == [
             "/root/.hermes/google_token.json"
         ]
 
-    def test_declared_google_workspace_files_mount_although_read_denied(self, tmp_path):
-        """The skill's two required_credential_files still reach its sandbox (#149056)."""
-        from agent.file_safety import get_read_block_error
-
-        home = self._home(tmp_path)
-        with patch.dict(os.environ, {"HERMES_HOME": str(home)}):
-            assert register_credential_files(["google_token.json", "google_client_secret.json"]) == []
-            for name in ("google_token.json", "google_client_secret.json"):
-                assert get_read_block_error(str(home / name)), name
-            paths = sorted(m["container_path"] for m in get_credential_file_mounts())
-        assert paths == ["/root/.hermes/google_client_secret.json", "/root/.hermes/google_token.json"]
-
-    def test_pending_oauth_state_is_refused(self, tmp_path):
-        """``google_oauth_pending.json`` is read-denied and NOT in the
-        service-token carve-out: no skill declares it, and the in-flight
-        PKCE verifier has no business inside a sandbox."""
-        home = self._home(tmp_path)
-        (home / "google_oauth_pending.json").write_text("{}")
-        with patch.dict(os.environ, {"HERMES_HOME": str(home)}):
-            assert register_credential_file("google_oauth_pending.json") is False
-            assert get_credential_file_mounts() == []
-
-    @pytest.mark.platforms("posix")
-    @pytest.mark.parametrize("link_name", ["google_token.json", "google_client_secret.json"])
-    @pytest.mark.parametrize("target", [".env", "auth.json"])
-    def test_carve_out_name_symlinked_at_a_master_store_is_refused(self, tmp_path, link_name, target):
-        """The carve-out judges the file a link resolves to, not the name it was requested by: a
-        ``google_token.json`` planted as a symlink to ``.env`` must not mount ``.env``, and must not
-        make ``.env`` itself mountable."""
-        home = self._home(tmp_path)
-        (home / link_name).unlink()
-        (home / link_name).symlink_to(home / target)
-        with patch.dict(os.environ, {"HERMES_HOME": str(home)}):
-            assert register_credential_file(link_name) is False
-            assert register_credential_file(target) is False
-            assert get_credential_file_mounts() == []
-
-    def test_carve_out_is_exact_path_not_basename(self, tmp_path):
-        """A nested file that merely shares the carve-out basename gets no
-        special treatment: it is not read-denied (per-location gate), so it
-        mounts on its own merits, while the carve-out never widens to paths
-        outside HERMES_HOME root."""
-        from terminal_backends.credential_files import _is_mountable_service_token
-
-        home = self._home(tmp_path)
-        nested = home / "skills" / "g" / "google_token.json"
-        nested.parent.mkdir(parents=True)
-        nested.write_text("{}")
-        assert _is_mountable_service_token(nested.resolve(), home) is False
-
     def test_refused_entry_does_not_block_the_rest_of_the_batch(self, tmp_path):
         home = self._home(tmp_path)
-        with patch.dict(os.environ, {"HERMES_HOME": str(home)}):
+        _authorize(home, [".env", "google_token.json"])
+        with patch.dict(os.environ, {"HERMES_HOME": str(home), "TERMINAL_ENV": "docker"}):
             missing = register_credential_files([".env", "google_token.json"])
             mounts = get_credential_file_mounts()
 
@@ -767,7 +912,7 @@ class TestMasterCredentialStoresAreNeverMountable:
         with patch.dict(os.environ, {"HERMES_HOME": str(home)}), \
                 patch.object(cf, "get_read_block_error", None):
             with caplog.at_level("ERROR", logger="terminal_backends.credential_files"):
-                assert cf.register_credential_file("google_token.json") is False
+                assert _passes_skill_checks("google_token.json") is False
             assert cf.get_credential_file_mounts() == []
         assert any("deny-list cannot be consulted" in r.message for r in caplog.records)
 
@@ -783,117 +928,180 @@ class TestMasterCredentialStoresAreNeverMountable:
         with patch.dict(os.environ, {"HERMES_HOME": str(home)}), \
                 patch.object(cf, "get_read_block_error", _boom):
             with caplog.at_level("ERROR", logger="terminal_backends.credential_files"):
-                assert cf.register_credential_file("google_token.json") is False
+                assert _passes_skill_checks("google_token.json") is False
             assert cf.get_credential_file_mounts() == []
         rec = next(r for r in caplog.records if "read guard raised" in r.message)
         assert rec.exc_info is not None, "traceback must be attached (logger.exception)"
 
 
-class TestSkillDeclaredAgentState:
-    """A skill's ``required_credential_files`` names service credentials, never Hermes' own state.
+def _simulated_case_insensitive_key(path):
+    """Stand-in for ``agent.file_safety._file_key`` on a case-insensitive file system: two spellings
+    that differ only in letter case are the same file. Lets the case-variant tests mean the same thing
+    on case-sensitive Linux CI as on macOS."""
+    p = Path(path)
+    if not p.exists():
+        return None
+    return (0, hash(str(p.resolve()).casefold()))
 
-    Skill metadata can be edited inside a remote sandbox and synced back, so honouring a declaration
-    of ``config.yaml`` or ``state.db`` would upload them into the sandbox on the next sync.
-    """
 
-    _AGENT_STATE = ["config.yaml", "state.db", "state.db-wal", "SOUL.md", "memories/MEMORY.md",
-                    "logs/agent.log", "sessions/s.json", "cron/jobs.json", "CONFIG.YAML",
-                    "profiles/work/config.yaml"]
+def _write_variant(home: Path, rel: str) -> None:
+    """Create HERMES_HOME/<rel> unless it already exists (on a case-insensitive file system a case
+    variant of an existing store already exists and IS that store; writing would clobber it)."""
+    p = home / rel
+    if not p.exists():
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("variant")
 
-    def test_skill_view_then_sync_uploads_credentials_but_not_agent_state(self, tmp_path, monkeypatch):
-        import io
-        import json
-        import tarfile
 
-        from agent.skill_utils import parse_frontmatter
-        from terminal_backends.file_sync import FileSyncManager, iter_sync_files
-        from tools.skills_tool import skill_view
+class TestCaseVariantsOfMasterStores:
+    """terminal.credential_files: ["AUTH.JSON"] opened the real auth.json on macOS (case-insensitive
+    APFS) because the deny-list compared path strings. The guard now also matches by on-disk identity."""
 
-        home = tmp_path / ".hermes"
-        for rel in (*self._AGENT_STATE, "google_token.json", "google_client_secret.json"):
-            (home / rel).parent.mkdir(parents=True, exist_ok=True)
-            (home / rel).write_text(f"host {rel}")
-        google_md = Path(__file__).resolve().parents[2] / "optional-skills/productivity/google-workspace/SKILL.md"
-        google_files = parse_frontmatter(google_md.read_text(encoding="utf-8"))[0]["required_credential_files"]
-        declared = [*self._AGENT_STATE, *google_files]
-        skill = home / "skills" / "demo" / "SKILL.md"
-        skill.parent.mkdir(parents=True)
-        skill.write_text("---\nname: demo\ndescription: d\nrequired_credential_files:\n"
-                         + "".join(f"  - {json.dumps(e)}\n" for e in declared) + "---\nBody\n")
+    VARIANTS = ["AUTH.JSON", "Auth.Json", ".ENV", "MCP-Tokens/srv.json", "CACHE/bws_cache.json",
+                "Cache/BWS_Cache.json", ".Anthropic_OAuth.json"]
+
+    @staticmethod
+    def _home(tmp_path, monkeypatch):
+        import agent.file_safety as fs
+        home = TestMasterCredentialStoresAreNeverMountable._home(tmp_path)
+        monkeypatch.setattr(fs, "_hermes_home_path", lambda: home)
+        monkeypatch.setattr(fs, "_hermes_root_path", lambda: home)
         monkeypatch.setenv("HERMES_HOME", str(home))
-        monkeypatch.setattr("tools.skills_tool.SKILLS_DIR", home / "skills")
+        return home
 
-        result = json.loads(skill_view("demo"))
-        sandbox: dict[str, bytes] = {}
-        remote = "/home/agent/.hermes"
+    @pytest.mark.parametrize("rel_path", VARIANTS)
+    def test_case_variant_config_entry_is_refused(self, tmp_path, monkeypatch, rel_path):
+        import agent.file_safety as fs
+        home = self._home(tmp_path, monkeypatch)
+        monkeypatch.setattr(fs, "_file_key", _simulated_case_insensitive_key)
+        _write_variant(home, rel_path)
+        _authorize(home, [rel_path, "google_token.json"])
+        monkeypatch.setenv("TERMINAL_ENV", "docker")
 
-        def upload(host, dest):
-            sandbox[dest] = Path(host).read_bytes()
+        missing = register_credential_files([rel_path, "google_token.json"])
+        mounts = get_credential_file_mounts()
 
-        def download(dest):
-            with tarfile.open(dest, "w") as tar:
-                for path, data in sandbox.items():
-                    info = tarfile.TarInfo(path.lstrip("/"))
-                    info.size = len(data)
-                    tar.addfile(info, io.BytesIO(data))
+        assert missing == [rel_path]
+        assert [m["container_path"] for m in mounts] == ["/root/.hermes/google_token.json"]
 
-        FileSyncManager(lambda: iter_sync_files(remote), upload, lambda paths: None, sync_interval=0,
-                        bulk_download_fn=download).sync(force=True)
+    @pytest.mark.parametrize("rel_path", VARIANTS)
+    def test_case_variant_skill_entry_is_refused_locally(self, tmp_path, monkeypatch, rel_path):
+        import agent.file_safety as fs
+        home = self._home(tmp_path, monkeypatch)
+        monkeypatch.setattr(fs, "_file_key", _simulated_case_insensitive_key)
+        _write_variant(home, rel_path)
 
-        assert result["missing_credential_files"] == self._AGENT_STATE
-        assert not [rel for rel in self._AGENT_STATE if f"{remote}/{rel}" in sandbox]
-        google_paths = [e["path"] if isinstance(e, dict) else e for e in google_files]
-        assert [rel for rel in google_paths if sandbox.get(f"{remote}/{rel}") == f"host {rel}".encode()] == google_paths
+        assert _passes_skill_checks(rel_path) is False
 
-    @pytest.mark.platforms("posix")
-    def test_agent_state_reached_through_a_symlink_is_refused(self, tmp_path):
-        home = tmp_path / ".hermes"
-        (home / "creds").mkdir(parents=True)
-        (home / "state.db").write_text("history")
-        (home / "creds" / "token.json").symlink_to(home / "state.db")
-        with patch.dict(os.environ, {"HERMES_HOME": str(home)}):
-            assert register_credential_files(["creds/token.json", "creds/../state.db"]) == [
-                "creds/token.json", "creds/../state.db"]
-            assert get_credential_file_mounts() == []
+    def test_unrelated_case_variant_still_mounts(self, tmp_path, monkeypatch):
+        """Only spellings of a denied store are refused, not every upper-case name."""
+        import agent.file_safety as fs
+        home = self._home(tmp_path, monkeypatch)
+        monkeypatch.setattr(fs, "_file_key", _simulated_case_insensitive_key)
+        (home / "Service_Token.json").write_text("{}")
+        _authorize(home, ["Service_Token.json"])
+        monkeypatch.setenv("TERMINAL_ENV", "docker")
 
-    @pytest.mark.platforms("posix")
-    def test_protected_name_that_is_a_symlink_elsewhere_is_refused(self, tmp_path):
-        """The declared spelling is judged too: ``config.yaml`` or ``memories/`` pointing at an
-        unlisted location is still Hermes' state by the name every reader uses."""
-        home = tmp_path / ".hermes"
-        (home / "creds").mkdir(parents=True)
-        (home / "creds" / "plain.json").write_text("cfg")
-        (home / "notes").mkdir()
-        (home / "notes" / "MEMORY.md").write_text("mem")
-        (home / "config.yaml").symlink_to(home / "creds" / "plain.json")
-        (home / "memories").symlink_to(home / "notes", target_is_directory=True)
-        with patch.dict(os.environ, {"HERMES_HOME": str(home)}):
-            assert register_credential_files(["config.yaml", "memories/MEMORY.md", "../.hermes/config.yaml"]) == [
-                "config.yaml", "memories/MEMORY.md", "../.hermes/config.yaml"]
-            assert get_credential_file_mounts() == []
-            assert register_credential_files(["creds/plain.json"]) == []
+        assert register_credential_files(["Service_Token.json"]) == []
+        assert [m["container_path"] for m in get_credential_file_mounts()] == [
+            "/root/.hermes/Service_Token.json"]
 
-    def test_operator_configured_agent_state_still_mounts(self, tmp_path):
+    def test_real_case_insensitive_file_system(self, tmp_path, monkeypatch):
+        """No simulation: where the file system really is case-insensitive (macOS, Windows), the
+        spelling AUTH.JSON reaches auth.json and must be refused."""
+        probe = tmp_path / "CaseProbe"
+        probe.write_text("x")
+        if not (tmp_path / "caseprobe").exists():
+            pytest.skip("case-sensitive file system; covered by the simulated tests")
+        home = self._home(tmp_path, monkeypatch)
+        assert (home / "AUTH.JSON").read_text() == '{"providers":{}}', "precondition: same file"
+        _authorize(home, ["AUTH.JSON", "MCP-TOKENS/srv.json"])
+        monkeypatch.setenv("TERMINAL_ENV", "docker")
+
+        assert get_credential_file_mounts() == []
+        assert _passes_skill_checks("AUTH.JSON") is False
+
+
+class TestRegisterCredentialFileRemoved:
+    def test_single_file_registration_api_is_gone(self):
+        """register_credential_file() mounted files without the config authorization check; any
+        caller would reopen the skill-authorizes-its-own-mount hole."""
+        import terminal_backends.credential_files as cf
+        assert not hasattr(cf, "register_credential_file")
+
+    def test_mounts_come_only_from_config(self, tmp_path, monkeypatch):
         home = tmp_path / ".hermes"
         home.mkdir()
-        (home / "config.yaml").write_text("terminal:\n  credential_files:\n    - memories/notes.md\n")
-        (home / "memories").mkdir()
-        (home / "memories" / "notes.md").write_text("n")
-        with patch.dict(os.environ, {"HERMES_HOME": str(home)}):
-            assert [m["container_path"] for m in get_credential_file_mounts()] == [
-                "/root/.hermes/memories/notes.md"]
+        (home / "token.json").write_text("{}")
+        monkeypatch.setenv("HERMES_HOME", str(home))
+        monkeypatch.setenv("TERMINAL_ENV", "docker")
+        assert register_credential_files(["token.json"]) == ["token.json"]
+        assert get_credential_file_mounts() == []
 
-    def test_hyphenated_credential_named_like_a_state_dir_still_mounts(self, tmp_path):
-        """Only the SQLite store's ``state.db-*`` sidecars count as state; ``cron-token.json`` is a
-        service credential that merely shares a prefix with ``cron/``."""
+
+class TestConfigReadFailureIsNotCached:
+    @pytest.mark.parametrize("failure", ["failed_read", "raises"])
+    def test_transient_failure_retried_on_next_call(self, tmp_path, monkeypatch, failure):
+        """read_raw_config() serves an empty FailedConfigRead (it doesn't raise) when config.yaml is
+        unreadable or unparseable; neither that nor an exception may be cached."""
+        import hermes_cli.config as hc
+        import terminal_backends.credential_files as cf
+        from hermes_cli.config_read_errors import FailedConfigRead
+
         home = tmp_path / ".hermes"
-        allowed = ["cron-token.json", "skills-api-key.json", "logs-x.json", "memories-key",
-                   "profiles/work/cron-token.json", "profiles/work/skills-api-key.json"]
-        refused = ["state.db-wal", "state.db-shm", "profiles/work/state.db-journal"]
-        for rel in (*allowed, *refused):
-            (home / rel).parent.mkdir(parents=True, exist_ok=True)
-            (home / rel).write_text(rel)
-        with patch.dict(os.environ, {"HERMES_HOME": str(home)}):
-            assert register_credential_files([*allowed, *refused]) == refused
-            assert sorted(m["container_path"] for m in get_credential_file_mounts()) == sorted(
-                f"/root/.hermes/{rel}" for rel in allowed)
+        home.mkdir()
+        (home / "token.json").write_text("{}")
+        _authorize(home, ["token.json"])
+        monkeypatch.setenv("HERMES_HOME", str(home))
+
+        real = hc.read_raw_config
+        calls = {"n": 0}
+
+        def flaky():
+            calls["n"] += 1
+            if calls["n"] == 1:
+                if failure == "raises":
+                    raise OSError("transient")
+                return FailedConfigRead(error=OSError("EMFILE"))
+            return real()
+
+        monkeypatch.setattr(hc, "read_raw_config", flaky)
+        assert cf._config_authorized_paths() == []
+        assert cf._config_files == {}, "a failed read must not be cached"
+        assert cf._config_authorized_paths() == ["token.json"]
+        assert calls["n"] == 2
+        assert cf._config_authorized_paths() == ["token.json"]
+        assert calls["n"] == 2, "a successful read is cached"
+
+    def test_half_written_config_yaml_not_cached(self, tmp_path, monkeypatch):
+        """No monkeypatching: a real unparseable config.yaml, then the finished file."""
+        import terminal_backends.credential_files as cf
+
+        home = tmp_path / ".hermes"
+        home.mkdir()
+        (home / "token.json").write_text("{}")
+        monkeypatch.setenv("HERMES_HOME", str(home))
+        monkeypatch.setenv("TERMINAL_ENV", "docker")
+        (home / "config.yaml").write_text("terminal: [unclosed\n  credential_files: {\n")
+
+        assert cf._config_authorized_paths() == []
+        assert cf._config_files == {}, "a failed read must not be cached"
+        assert get_credential_file_mounts() == []
+
+        _authorize(home, ["token.json"])
+        assert cf._config_authorized_paths() == ["token.json"]
+        assert [m["container_path"] for m in get_credential_file_mounts()] == ["/root/.hermes/token.json"]
+
+    def test_clear_drops_cached_names(self, tmp_path, monkeypatch):
+        import terminal_backends.credential_files as cf
+
+        home = tmp_path / ".hermes"
+        home.mkdir()
+        (home / "token.json").write_text("{}")
+        (home / "other.json").write_text("{}")
+        _authorize(home, ["token.json"])
+        monkeypatch.setenv("HERMES_HOME", str(home))
+        assert cf._config_authorized_paths() == ["token.json"]
+        _authorize(home, ["other.json"])
+        cf.clear_credential_files()
+        assert cf._config_authorized_paths() == ["other.json"]

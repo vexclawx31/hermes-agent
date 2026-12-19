@@ -317,6 +317,10 @@ def request_elicitation_consent(message: str, description: str, *,
     # would detach the viewer mid-turn instead of failing closed like the in-process ``-q`` input() path.
     if _ctx._is_single_query_approval_context():
         return "decline"
+    # approvals.shared_chat_mode: deny — the consent request (its text and its buttons) is not posted where
+    # others read; declined at once, like every other approval there.
+    if _ctx._is_shared_chat_approval_context():
+        return "decline"
     scoped = remember_key is not None
 
     # api_server is an unattended *platform* for the dangerous-command gate, but a live ``/v1/runs`` run

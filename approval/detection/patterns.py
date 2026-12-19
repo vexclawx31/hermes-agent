@@ -874,15 +874,9 @@ DANGEROUS_PATTERNS = [
     (rf'{_GIT}branch\b[^;|&\n]*?(?:-f\b|--force\b)[^;|&\n]*?(?:-d\b|--delete\b)', "git branch force delete (long flags, force-first)"),
     # chmod +x then immediate run: the script content may hold dangerous commands individual patterns miss.
     (r'\bchmod\s+\+x\b.*[;&|]+\s*\./', "chmod +x followed by immediate execution"),
-    # Sudo stdin/askpass/shell/list-privs flags. The agent has no TTY, so sudo invocations that succeed
-    # non-interactively read the password from stdin (-S) or askpass (-A); -s (shell) and -a (list) are gated as
-    # privilege chains (read SUDO_PASSWORD from .env -> sudo -S -s). Plain `sudo cmd` is TTY-bound and excluded. Input
-    # is lowercased, so S/s and A/a collapse. Lazy `[^;|&\n]*?` allows flag args without spanning separators. sudo
-    # resolves unambiguous long-flag prefixes: `--stdin` is the only long option starting with "st", `--askpass` the
-    # only one starting with "a".
-    (r'\bsudo\b[^;|&\n]*?\s+(?:-s\b|--st[a-z]*\b|-a\b|--a[a-z]*\b)', "sudo with privilege flag (stdin/askpass/shell/list)"),
-    # Combined short-flag form (-nS, -sa, -las).
-    (r'\bsudo\b[^;|&\n]*?\s+-[a-z]*[sa][a-z]*\b', "sudo with combined-flag privilege escalation"),
+    # Sudo stdin/askpass/shell/login/list flags are NOT regex rules: a regex cannot tell sudo's own options
+    # from the target program's (`sudo -n /usr/bin/shasum -a 256 f`) or a path that merely contains "sudo"
+    # (`agent-sudo-scope --apply`). See _sudo_privilege_findings, which parses sudo's real option grammar.
     # Package-manager uninstall commands can remove installed software outside
     # the current project (notably `npm uninstall -g`). Treat their destructive
     # subcommands like other state-removing operations while leaving installs
@@ -945,6 +939,9 @@ SMART_MANUAL_ONLY_DESCRIPTIONS = frozenset({OSASCRIPT_RISKY_DESCRIPTION, OSASCRI
 _REMOVED_PATTERN_KEY_ALIASES = {
     "script execution via -e/-c flag": "(python[23]?|perl|ruby|node)\\s+-[ec]\\s+",
     "script execution via heredoc": "(python[23]?|perl|ruby|node)\\s+<<",
+    # The sudo flag rules became a parser; their regex-derived legacy key was "sudo".
+    "sudo with privilege flag (stdin/askpass/shell/list)": "sudo",
+    "sudo with combined-flag privilege escalation": "sudo",
 }
 # description <-> legacy regex-derived key (the old approval key, kept for backwards compatibility
 # with stored allowlist/session entries), both ways.
@@ -1010,12 +1007,33 @@ def _lower_preserving_flags(command: str) -> str:
 
 
 _PARAM_REPLACEMENT_RE = re.compile(r"\$\{[^}/\s]+/[^}/]*/(?P<replacement>[^}]*)\}")
-_PARAM_DEFAULT_RE = re.compile(r"\$\{[^}:}\s]+:-(?P<default>[^}]*)\}")
+_PARAM_DEFAULT_RE = re.compile(r"\$\{[^}:=+\-\s]+:?[-=+](?P<default>[^}]*)\}")  # :- - := = :+ +
 _SIMPLE_SHELL_LITERAL_RE = re.compile(r"^[A-Za-z0-9_./:@%+=,-]+$")
 _ENV_ASSIGNMENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*")
 _COMMAND_WRAPPER_WORDS = {"sudo", "env", "exec", "nohup", "setsid", "time", "command", "builtin",
                           "nice", "timeout", "stdbuf", "ionice", "chrt", "taskset", "chroot"}
-_SUDO_OPTIONS_WITH_ARG = {"-c", "--close-from", "-g", "--group", "-h", "--host", "-p", "--prompt", "-u", "--user"}
+# sudo 1.9 option grammar (getopt "+Aa:BbC:c:D:Eeg:Hh::iKklNnPp:R:r:SsT:t:U:u:Vv"): option parsing stops at the
+# first non-option word, which is the command. `-h` takes only an attached value, so it never owns the next word.
+_SUDO_SHORT_WITH_ARG = frozenset("aCcDgpRrTtUu")
+_SUDO_LONG_OPTIONS = {
+    # long name -> (takes a required separate-or-= argument, short equivalent)
+    "askpass": (False, "A"), "auth-type": (True, "a"), "background": (False, "b"), "bell": (False, "B"),
+    "chdir": (True, "D"), "chroot": (True, "R"), "close-from": (True, "C"), "command-timeout": (True, "T"),
+    "edit": (False, "e"), "group": (True, "g"), "help": (False, "h"), "host": (True, "h"),
+    "list": (False, "l"), "login": (False, "i"), "login-class": (True, "c"), "no-update": (False, "N"),
+    "non-interactive": (False, "n"), "other-user": (True, "U"), "preserve-env": (False, "E"),
+    "preserve-groups": (False, "P"), "prompt": (True, "p"), "remove-timestamp": (False, "K"),
+    "reset-timestamp": (False, "k"), "role": (True, "r"), "set-home": (False, "H"), "shell": (False, "s"),
+    "stdin": (False, "S"), "type": (True, "t"), "user": (True, "u"), "validate": (False, "v"),
+    "version": (False, "V"),
+}
+# Gated: password from stdin (-S) or an askpass helper (-A), root shell (-s) or login shell (-i), and listing
+# privileges (-l). An agent has no TTY, so these are the sudo forms that chain into unattended root access.
+_SUDO_PRIVILEGE_SHORT = frozenset("SAsil")
+_SUDO_PRIVILEGE_DESCRIPTION = "sudo with privilege flag (stdin/askpass/shell/list)"
+_SUDO_COMBINED_PRIVILEGE_DESCRIPTION = "sudo with combined-flag privilege escalation"
+_SUDO_OPTIONS_WITH_ARG = {f"-{c}" for c in _SUDO_SHORT_WITH_ARG} | {"-h"} | {
+    f"--{name}" for name, (takes_arg, _) in _SUDO_LONG_OPTIONS.items() if takes_arg}
 # Adapted from embwl0x's command-position work in #76063. Option operands are
 # data, not executable positions; option spelling remains case-sensitive.
 _COMMAND_WRAPPER_OPTIONS_WITH_ARG = {
@@ -1171,10 +1189,14 @@ def _shell_segment_tokens(segment: str, start: int) -> list[str] | None:
         return None
 
 
-def _iter_top_level_shell_segments(command: str):
-    """Yield top-level command segments in one left-to-right pass."""
+def _iter_top_level_shell_segments(command: str, *, redirections: bool = False):
+    """Yield top-level command segments in one left-to-right pass. *redirections*: an ``&`` that is part of a
+    redirection operator (``2>&1``, ``>&2``, ``&>file``, ``<&0``) does not end the segment."""
     start = 0
     for kind, i, j, quote in _scan_shell(command, comments=True):
+        if redirections and kind == "char" and quote is None and command[i] == "&" and (
+                (i and command[i - 1] in "<>") or command.startswith(">", i + 1)):
+            continue
         if kind == "comment" or (kind == "char" and quote is None and command[i] in ";&|\n"):
             if start < i:
                 yield command[start:i]
@@ -1831,6 +1853,258 @@ def _quoted_text_is_executed(variant: str, pattern_re: "re.Pattern[str] | _PipeR
     return False
 
 
+def _resolve_sudo_long_option(name: str) -> tuple[bool, str] | None:
+    """getopt_long semantics: an exact name or an unambiguous prefix. Unknown or ambiguous -> None
+    (sudo refuses to run)."""
+    if name in _SUDO_LONG_OPTIONS:
+        return _SUDO_LONG_OPTIONS[name]
+    matches = [spec for long_name, spec in _SUDO_LONG_OPTIONS.items() if long_name.startswith(name)]
+    if name and len(matches) == 1:
+        return matches[0]
+    # Fail closed on an ambiguous prefix that could resolve to a gated option on a sudo build
+    # without one of the other candidates (`--log`: --login vs --login-class).
+    return next((spec for spec in matches if spec[1] in _SUDO_PRIVILEGE_SHORT), None) if name else None
+
+
+def _is_sudo_word(word: str) -> bool:
+    """The word IS sudo: ``sudo``, ``/usr/bin/sudo``, ``$(which sudo)`` spellings (``[$`(]*(?:.*/)?sudo[)`]*``,
+    any case). String operations, not a regex: the overlapping prefix classes backtracked quadratically."""
+    word = word.rstrip(")`")
+    tail = word.rsplit("/", 1)[1] if "/" in word else word.lstrip("$`(")
+    return tail.lower() == "sudo"
+
+
+_SUDO_ENV_ASSIGNMENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+
+
+_REDIRECT_FD_MARK = "\x00fd:"
+# An fd number is part of a redirection only when it starts a word and touches the operator (`2>x`, `2>&1`);
+# `-C 3 >x` keeps 3 as -C's value.
+_REDIRECT_FD_RE = re.compile(r"(?:(?<=\s)|^)(\d+)(?=[<>])")
+
+
+def _sudo_segment_tokens(segment: str) -> list[str] | None:
+    """:func:`_shell_segment_tokens` for the sudo parser: redirection operators (``>``, ``2>&1``, ``&>``,
+    ``>&``) lex as their own words, and an fd number touching one is marked so it is dropped with it."""
+    try:
+        lexer = shlex.shlex(_REDIRECT_FD_RE.sub(_REDIRECT_FD_MARK + r"\1", segment), posix=True,
+                            punctuation_chars="<>&")
+        lexer.whitespace_split, lexer.commenters = True, ""
+        return list(lexer)
+    except ValueError:
+        return None
+
+
+def _strip_redirections(tokens: list[str]) -> list[str]:
+    """Drop shell redirections (`2>/dev/null`, `</dev/stdin`, `>&2`, `2>&1`, `&>f`): the shell removes them
+    before sudo sees its argv, wherever they appear among sudo's options."""
+    kept: list[str] = []
+    skip_target = False
+    for token in tokens:
+        if skip_target:
+            skip_target = False
+            continue
+        if token.startswith(_REDIRECT_FD_MARK):
+            continue  # the fd of the operator that follows
+        if token and set(token) <= set("<>&") and any(c in token for c in "<>"):
+            skip_target = True
+            continue
+        kept.append(token)
+    return kept
+
+
+_SUDO_OPTION_WINDOW = 64
+
+
+def _sudo_privilege_flag(args: list[str], exhausted: str | None = None) -> str | None:
+    """Return the finding description if sudo's OWN options (args after the sudo word, up to the
+    command) include a gated flag. Option parsing stops at `--` or the first non-option word, so
+    the target program's flags (`shasum -a`, `env -i`, `ln -s`) are never read as sudo's.
+    `VAR=value` words may sit among sudo's options and do not end them. *exhausted* is returned when the
+    words end while still among sudo's options (``xargs sudo -n``: stdin supplies the rest, flags included).
+    Only the first :data:`_SUDO_OPTION_WINDOW` words are read (linear over many sudo words); options that
+    reach that bound without a command fail closed."""
+    if len(args) > _SUDO_OPTION_WINDOW:
+        args, exhausted = args[:_SUDO_OPTION_WINDOW], _SUDO_PRIVILEGE_DESCRIPTION
+    args = _strip_redirections(args)
+    index = 0
+    while index < len(args):
+        token = args[index]
+        index += 1
+        if not token.startswith("-") and _SUDO_ENV_ASSIGNMENT_RE.match(token):
+            continue
+        if token == "--" or not token.startswith("-") or token == "-":
+            return None
+        if token.startswith("--"):
+            name, equals, _ = token[2:].partition("=")
+            spec = _resolve_sudo_long_option(name)
+            if spec is None:
+                return None  # sudo exits with a usage error; nothing runs
+            takes_arg, short = spec
+            if short in _SUDO_PRIVILEGE_SHORT:
+                return _SUDO_PRIVILEGE_DESCRIPTION
+            if takes_arg and not equals:
+                index += 1
+            continue
+        bundle = token[1:]
+        for position, char in enumerate(bundle):
+            if char in _SUDO_PRIVILEGE_SHORT:
+                return _SUDO_COMBINED_PRIVILEGE_DESCRIPTION if len(bundle) > 1 else _SUDO_PRIVILEGE_DESCRIPTION
+            if char in _SUDO_SHORT_WITH_ARG:
+                # The value is the rest of this token, or the next word when the option ends the token.
+                if position == len(bundle) - 1:
+                    index += 1
+                break
+            if char == "h":
+                # `-hHOST`, or `-h host` (remote listing). Consuming a following plain word only
+                # ever lets parsing continue, so it can only find more, never less.
+                if position == len(bundle) - 1 and index < len(args) and not args[index].startswith("-"):
+                    index += 1
+                break
+    return exhausted
+
+
+def _may_spell_sudo(command: str) -> bool:
+    """False only when no word of *command* can deobfuscate to sudo: the detector's deobfuscation
+    (quote/escape stripping, literal expansions) keeps a word's letters in order, so a sudo word needs
+    s, u, d, o as an in-order subsequence of the text. Linear; skips the parse for most commands."""
+    pos, lowered = 0, command.lower()
+    for letter in "sudo":
+        pos = lowered.find(letter, pos)
+        if pos < 0:
+            return False
+        pos += 1
+    return True
+
+
+# A plain command has no quoting, escapes, expansions, globs, braces, subshells, comments or redirections:
+# only words and the separators ; & | (and newlines). The option parser reads exactly those; anything else
+# also gets the coarse rule below.
+_PLAIN_COMMAND_RE = re.compile(r"[A-Za-z0-9_./:=,@%+~\s;&|-]*")
+# sudo at a command-like position (start, after whitespace, a separator, `(`, a quote, `/` or `=`),
+# also spelled with a brace or glob suffix (`sudo{,}`).
+_SUDO_POSITION_RE = re.compile(r"(?i)(?:^|(?<=[\s;&|(`'\"/{=]))sudo(?=[\s)'\"`;&|{}\[*?]|$)")
+# Any option-looking word that may be a gated sudo flag: a bundle holding S/A/s/i/l, or the long forms.
+_SUDO_GATED_OPTION_RE = re.compile(r"(?<![^\s'\"=(`{;&|<>\\])-(?:-(?:st|as|sh|log|li)[A-Za-z-]*|[A-Za-z0-9]*[SAsil])")
+
+
+def _sudo_coarse_findings(command: str):
+    """For a command that is not plain (:data:`_PLAIN_COMMAND_RE`): fail closed when sudo appears at a command-like
+    position and any gated-looking option follows it anywhere. Shell syntax (redirections among sudo's options,
+    quoted or escaped operators, nested substitutions, xargs replacement words) can hide where sudo's own
+    options end; then any such flag needs a human. Linear: two regex scans."""
+    if _PLAIN_COMMAND_RE.fullmatch(command):
+        return
+    command = command.replace("\\\n", " ")  # a line continuation joins the words around it
+    match = _SUDO_POSITION_RE.search(command)
+    if match and (_SUDO_GATED_OPTION_RE.search(command, match.end()) or _sudo_options_hold_an_expansion(command, match.end())):
+        yield _SUDO_PRIVILEGE_DESCRIPTION
+
+
+def _sudo_options_hold_an_expansion(command: str, start: int) -> bool:
+    """An expansion (`$`, a backtick) among sudo's own option words, or as the first word that would be its
+    command: what it expands to is unknown (`sudo -$(printf S) id`, `f=-S; sudo $f id`, `sudo "$@"`), so it may
+    be a gated flag. Words split on whitespace from the raw text; an option that takes a value skips it."""
+    skip = False
+    for word in command[start:].split():
+        if word[:1] in ";&|)\n":
+            return False  # the sudo command ended
+        if skip:
+            skip = False
+            continue
+        bare = word.strip("'\"")
+        if bare.startswith("-") and bare != "-":
+            if "$" in word or "`" in word:
+                return True
+            skip = bare in _SUDO_OPTIONS_WITH_ARG
+            if bare == "--":
+                return False
+            continue
+        if _SUDO_ENV_ASSIGNMENT_RE.match(bare):
+            continue
+        return "$" in word or "`" in word  # the first non-option word: sudo's command, or an unknown flag
+    return False
+
+
+def _sudo_privilege_findings(command: str, depth: int = 0):
+    """Yield a finding for each sudo invocation whose own options include a gated flag. sudo is any
+    word that IS sudo (basename, any case: macOS filesystems are case-insensitive), at a command
+    position or behind a launcher (`xargs sudo`, `find -exec sudo`, `$(which sudo)`). A path that
+    merely contains "sudo" (`agent-sudo-scope`) and quoted prose are data, except where the shell
+    runs it as code: command substitutions (also inside double quotes), `eval` and `env -S`."""
+    if not _may_spell_sudo(command):
+        return
+    if depth > 8:
+        if re.search(r"(?i:\bsudo\b)", command):
+            yield _SUDO_PRIVILEGE_DESCRIPTION  # fail closed past the nesting bound
+        return
+    # Command substitutions run even inside double quotes (`echo "$(sudo -S id)"`). Balanced, outermost
+    # first (an inner one is inside its body, scanned by the recursion).
+    pos = 0
+    while (start := command.find("$(", pos)) >= 0:
+        end = _scan_dollar_paren_end(command, start)
+        if end is None:  # unbalanced: what runs is unknown
+            if re.search(r"(?i:sudo)", command[start:]):
+                yield _SUDO_PRIVILEGE_DESCRIPTION
+            break
+        yield from _sudo_privilege_findings(command[start + 2:end - 1], depth + 1)
+        pos = end
+    for match in re.finditer(r"`([^`]*)`", command):
+        yield from _sudo_privilege_findings(match.group(1), depth + 1)
+    for segment in _iter_top_level_shell_segments(command, redirections=True):
+        tokens = _sudo_segment_tokens(segment)
+        if tokens is None:
+            # Malformed quoting: we cannot tell where sudo's options end, so fail closed on any
+            # option-looking word after a sudo word that could be a gated flag.
+            if re.search(r"(?i:\bsudo\b)[^\n]*\s-(?:-(?:st|as|sh|log|li)|[A-Za-z]*[SAsil])", segment):
+                yield _SUDO_PRIVILEGE_DESCRIPTION
+            continue
+        words = [_deobfuscate_shell_word_for_detection(t) for t in tokens]
+        xargs, replace, recursed = False, None, False
+        for position, word in enumerate(words):
+            name = os.path.basename(word)
+            if _is_sudo_word(word):
+                args = words[position + 1:]
+                if xargs:
+                    # Behind xargs, stdin supplies the rest of sudo's argv (options that run out are unknown), and
+                    # an -I/-J replacement word may become any of sudo's options.
+                    args = ["-S" if replace is not None and replace in arg else arg for arg in args]
+                finding = _sudo_privilege_flag(args, _SUDO_PRIVILEGE_DESCRIPTION if xargs else None)
+                if finding:
+                    yield finding
+            elif name == "xargs":
+                xargs = True
+                for index in range(position + 1, len(words)):
+                    arg = words[index]
+                    if arg in ("-I", "-J") and index + 1 < len(words):
+                        replace = words[index + 1]
+                    elif arg[:2] in ("-I", "-J") and len(arg) > 2:
+                        replace = arg[2:]
+                    elif arg.startswith("--replace"):
+                        replace = arg.partition("=")[2] or "{}"
+                    elif not arg.startswith("-"):
+                        break
+            elif recursed:
+                continue  # the first eval / env -S payload already holds the rest of the segment
+            elif name == "eval":
+                # Once per segment: the payload is the rest of the segment, so a later eval is scanned inside
+                # it. Recursing per eval word grew combinatorially (`eval eval ... sudo`). The words after it
+                # are still scanned here too (`find ./eval ... -exec sudo -S ...`).
+                yield from _sudo_privilege_findings(" ".join(words[position + 1:]), depth + 1)
+                recursed = True
+            elif name == "env":
+                # `env -S 'cmd args'` / `--split-string=...` re-splits its payload into a command.
+                for index in range(position + 1, len(words)):
+                    arg = words[index]
+                    if arg.startswith("--split-string") or (arg.startswith("-S") and not arg.startswith("--")):
+                        payload = arg.partition("=")[2] if arg.startswith("--") else arg[2:]
+                        yield from _sudo_privilege_findings(" ".join([payload, *words[index + 1:]]).strip(), depth + 1)
+                        recursed = True
+                        break
+                    if not arg.startswith("-") and not _SUDO_ENV_ASSIGNMENT_RE.match(arg):
+                        break
+
+
 def _iter_dangerous_descriptions(command: str, only: frozenset[str] | None = None):
     """Yield the description (= pattern key) of every dangerous match, in detection order; may repeat.
     *only* restricts the scan to those pattern rules and skips the parser-limit, execution-flag and
@@ -1870,6 +2144,11 @@ def _iter_dangerous_descriptions(command: str, only: frozenset[str] | None = Non
                     yield description
             elif pattern_re.search(command_lower):
                 yield description
+        if only is None:  # the sudo option-grammar floor (#56) is not a content rule
+            yield from _sudo_privilege_findings(command_variant)
+            yield from _sudo_coarse_findings(command_variant)
+    if only is None:  # also the command as written: the variants drop escapes (`-p x\&y` reads as plain there)
+        yield from _sudo_coarse_findings(command)
     if capped and only is None:
         yield _PARSER_LIMIT_DESCRIPTION
     if only is not None:
@@ -1913,3 +2192,11 @@ def detect_content_rule_keys(command: str) -> list[str]:
         # Safe only because the hardline scan walks every variant under an equal budget, so it ran
         # out too, and the gates then require a one-shot approval for the whole command (pinned).
         return []
+    return list(dict.fromkeys(_iter_dangerous_descriptions(command, only=_CONTENT_RULE_DESCRIPTIONS)))
+
+
+def detect_dangerous_keys(command: str) -> list[str]:
+    """Every dangerous-pattern key the command matches, across all variants, in detection order (fork).
+    ``detect_dangerous_command`` reports only the first; callers that must not miss a later, more
+    serious category in a compound command (the human-required approval floor) use this."""
+    return list(dict.fromkeys(_iter_dangerous_descriptions(command)))

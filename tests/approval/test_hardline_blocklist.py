@@ -496,7 +496,9 @@ def test_deep_eval_nesting_fails_closed(level):
     assert detect_hardline_command(level * 2 + "ls") == (False, None)
     deep = level * 64 + "ls"
     assert detect_hardline_command(deep) == (True, _PARSER_LIMIT_DESCRIPTION)
-    assert detect_dangerous_command(deep)[2] == _PARSER_LIMIT_DESCRIPTION
+    # Fork: the sudo option parser names its own finding first; the hardline verdict above already blocks.
+    expected = "sudo with privilege flag (stdin/askpass/shell/list)" if "sudo" in level else _PARSER_LIMIT_DESCRIPTION
+    assert detect_dangerous_command(deep)[2] == expected
 
 
 # DANGEROUS-tier duplicates of the mkfs/dd rules must be anchored the same
