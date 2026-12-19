@@ -26,7 +26,7 @@ from agent.served_model import result_model_fields
 # Verification-continuation nudges (verify-on-stop / pre_verify) must be stripped from
 # returned/live history to avoid role-alternation breaks; the assistant response is
 # real content and is not flagged. (#65919)
-_VERIFICATION_CONTINUATION_FLAGS = ("_verification_stop_synthetic", "_pre_verify_synthetic")
+_VERIFICATION_CONTINUATION_FLAGS = ("_verification_stop_synthetic", "_pre_verify_synthetic", "_stop_guard_synthetic")
 
 _SENTENCE_END = {".", "!", "?", "。", "！", "？", "`", ")"}
 
@@ -572,10 +572,12 @@ def apply_llm_output_transform(
     if held:
         rewrite = _run_held_transforms(held, payload, logger)
     else:
-        # First hook to return a string wins; None/empty leaves the text unchanged.
+        # Plugin hooks run as one priority-ordered chain and come back as at most one result (the
+        # chain's final text, see plugins_dispatch._HOOK_CHAINED_HOOKS). None/empty leaves the text unchanged.
         rewrite = next((r for r in _invoke_hook_safely("transform_llm_output", logger, **payload)
                         if isinstance(r, str) and r), None)
     if rewrite:
+        # ``pre_transform`` is the text before the whole chain.
         pre_transform, final_response, transformed = final_response, rewrite, True
     agent._llm_output_transform = (turn_id, transformed, pre_transform)
     return final_response, transformed, pre_transform

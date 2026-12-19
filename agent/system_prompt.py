@@ -17,6 +17,7 @@ import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from agent.builtin_memory_gate import OMITTED_NOTE as BUILTIN_MEMORY_OMITTED_NOTE, builtin_memory_verdict
 from agent.delegation_context import owned_kanban_task
 from agent.prompt_cache_scope import conversation_id
 from agent.prompt_builder import (
@@ -575,8 +576,18 @@ def _timestamp_line(agent: Any) -> str:
     if getattr(agent, "_bot_chat_timeless_prompt", False):
         timestamp_line = f"Timezone: {', '.join(_bits)}" if _bits else ""
     trailer = (("Session ID", agent.session_id if agent.pass_session_id else None), ("Model", agent.model),
-               ("Provider", agent.provider), ("Platform", agent.platform))
+               ("Provider", agent.provider), ("Platform", agent.platform),
+               ("Recall scope", recall_scope_trailer_value(agent)))
     return timestamp_line + "".join(f"\n{label}: {value}" for label, value in trailer if value)
+
+
+def recall_scope_trailer_value(agent: Any) -> Optional[str]:
+    """The memory partition this prompt's memory block was built for (agent/recall_scope.py):
+    None when unenforced (no trailer line), "none" when enforced without a scope."""
+    partition = getattr(getattr(agent, "_memory_store", None), "_scope_partition", None)
+    if not isinstance(partition, str):
+        return None
+    return partition or "none"
 
 
 def _memory_parts(agent: Any) -> list[str]:
@@ -585,10 +596,18 @@ def _memory_parts(agent: Any) -> list[str]:
     tools the toolset config gated off)."""
     parts: list[str] = []
     if agent._memory_store:
-        for enabled, kind in ((agent._memory_enabled, "memory"), (agent._user_profile_enabled, "user")):
-            block = agent._memory_store.format_for_system_prompt(kind) if enabled else None
-            if block:
-                parts.append(block)
+        kinds = [kind for enabled, kind in ((agent._memory_enabled, "memory"), (agent._user_profile_enabled, "user"))
+                 if enabled]
+        parts = [block for kind in kinds if (block := agent._memory_store.format_for_system_prompt(kind))]
+        # A filter_builtin_memory plugin may keep the curated notes, or some entries, out of this chat
+        # (decided per prompt build; agent/builtin_memory_gate.py).
+        if parts:
+            verdict = builtin_memory_verdict(agent, "system_prompt")
+            if not verdict.allowed:
+                parts = [BUILTIN_MEMORY_OMITTED_NOTE]
+            elif verdict.keeps:
+                parts = [block for kind in kinds
+                         if (block := agent._memory_store.format_for_system_prompt(kind, keep=verdict.keeps_entry))]
     # External memory provider system prompt block (additive to built-in). Gated on the same check
     # ``inject_memory_provider_tools`` uses so we never advertise provider tools that the agent's toolset
     # configuration has already gated off (#81014).

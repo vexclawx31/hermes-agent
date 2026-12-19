@@ -74,6 +74,26 @@ def _settled_result(fut, outcome: str):
         return None
 
 
+def _turn_author_verified(ctx: Any) -> bool:
+    """Whether the turn's text is wholly its source user's: the persisted sender (gateway/sender_attribution.py)
+    is trusted (no merged senders, backfill or quoted reply) and is that same user."""
+    meta = getattr(ctx, "persist_user_display_metadata", None)
+    sender = meta.get("sender") if isinstance(meta, dict) else None
+    return (isinstance(sender, dict) and sender.get("trusted") is True
+            and str(sender.get("user_id") or "") == str(getattr(ctx.source, "user_id", None) or "-"))
+
+
+UNKNOWN_TURN_AUTHOR = {"id": None, "name": "unknown author", "is_bot": False, "verified": False}
+
+
+def _live_plugin_author(ctx: Any):
+    """The host ``PluginAuthor`` of a plugin-injected turn, read ONLY from ``TurnContext.plugin_author``
+    (filled from the live event). Display metadata never makes a turn plugin-authored."""
+    from agent.plugin_author import PluginAuthor
+    author = getattr(ctx, "plugin_author", None)
+    return author if type(author) is PluginAuthor else None  # never the event's display metadata
+
+
 def _renders_exec_approval_buttons(adapter_cls: type) -> bool:
     """True when the adapter class renders native approval buttons. BasePlatformAdapter subclasses
     say so through ``supports_exec_approval_buttons``; anything else (test doubles, relay-style
@@ -1200,12 +1220,39 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             api = api_execution.get()
             if api is not None and api.get('relay_metadata') and _accepts_keyword(agent.run_conversation, "relay_metadata"):
                 kwargs["relay_metadata"] = api['relay_metadata']  # main: api_server forwards body.metadata
-            if _accepts_keyword(agent.run_conversation, "turn_author"):
+            plugin_author = _live_plugin_author(ctx)
+            unknown_author = getattr(ctx, "unknown_author", False) is True
+            if unknown_author and _accepts_keyword(agent.run_conversation, "turn_author"):
+                # Mixed plugin + other-sender text: nobody can be named as its author.
+                kwargs["turn_author"] = dict(UNKNOWN_TURN_AUTHOR)
+            elif plugin_author is not None and _accepts_keyword(agent.run_conversation, "turn_author"):
+                # A plugin-authored turn: the agent the plugin named, as a bot, never the origin's human.
+                kwargs["turn_author"] = plugin_author.turn_author()
+            elif _accepts_keyword(agent.run_conversation, "turn_author"):
                 # Sent on every transport: a provider gating durable writes needs the bot flag in a DM too.
                 from gateway.session_ingress import admission_author
-                kwargs["turn_author"] = (api.get('turn_author') if api is not None else
-                    admission_author.get() or {"id": ctx.source.user_id or None, "name": ctx.source.user_name or None,
-                                               "is_bot": bool(getattr(ctx.source, "is_bot", False))})
+                carried = api.get('turn_author') if api is not None else admission_author.get()
+                if api is not None and not (isinstance(carried, dict) and carried):
+                    # Upstream contract: an API turn without an author has NO author, never the
+                    # transport principal (tests/gateway/test_api_cutover_contract.py).
+                    kwargs["turn_author"] = None
+                elif isinstance(carried, dict) and carried:
+                    # An API client's or a queued admission's author: never trusted as a verified sender.
+                    kwargs["turn_author"] = {k: v for k, v in carried.items() if k not in ("verified", "label_id")}
+                else:
+                    kwargs["turn_author"] = {"id": ctx.source.user_id or None, "name": ctx.source.user_name or None,
+                                             "is_bot": bool(getattr(ctx.source, "is_bot", False))}
+                from agent.recall_scope import attribution_enabled, author_id_redactor
+                if attribution_enabled() and kwargs["turn_author"] is not None:
+                    from_source = not (isinstance(carried, dict) and carried)
+                    # Labels must not name this user for mixed text (merged senders, backfill, quotes).
+                    kwargs["turn_author"]["verified"] = from_source and _turn_author_verified(ctx)
+                    if from_source:
+                        # The id providers write into memory text: hashed where privacy.redact_pii applies.
+                        platform = getattr(ctx.source.platform, "value", ctx.source.platform)
+                        label_id = author_id_redactor()(platform, ctx.source.user_id)
+                        if label_id and label_id != ctx.source.user_id:
+                            kwargs["turn_author"]["label_id"] = label_id
             if ctx.title_user_message is not None:
                 kwargs["title_user_message"] = ctx.title_user_message
             if observed_group_context:
@@ -1230,6 +1277,10 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             # turn so a restart-interrupted turn is recorded WITH its id for drain-window dedup.
             if ctx.inbound_message_id is not None:
                 kwargs["persist_user_platform_id"] = str(ctx.inbound_message_id)
+            # Set every turn (None when unproven) so a cached agent never keeps the previous turn's scope.
+            from gateway.sender_attribution import trusted_turn_scope
+            agent._recall_scope = (None if plugin_author is not None or unknown_author
+                                   else trusted_turn_scope(ctx.source))
             from agent.notification_presentation import notification_turn
             from gateway.session_results import execution_result
             captured = execution_result.get()
