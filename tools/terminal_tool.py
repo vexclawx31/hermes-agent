@@ -78,6 +78,9 @@ def _safe_parse_import_env(name: str, default: Any, converter, type_label: str):
 
 # Hard cap on foreground timeout; override via TERMINAL_MAX_FOREGROUND_TIMEOUT env var.
 FOREGROUND_MAX_TIMEOUT = _safe_parse_import_env("TERMINAL_MAX_FOREGROUND_TIMEOUT", 600, int, "integer")
+# Outer-deadline headroom a sibling rollout needs beyond its protected sink bound: admission, finalization
+# and pre-dispatch middleware.
+SIBLING_ROLLOUT_OUTER_MARGIN_S = 120
 
 
 # Approval / sudo-prompt UI callbacks (CLI registers prompt_toolkit-aware
@@ -1744,6 +1747,62 @@ def terminal_tool(
             # no session is bound.
             session_key = get_current_session_key(default="") or (task_id or "")
             cwd_key = session_cwd_key(task_id)
+
+            # Explicit pre-scanner admission for protected policy-derived helper argv.
+            from tools.sibling_service_policy import admit_terminal_command, is_candidate
+            from agent.deadline import run_bounded_sync
+            sibling_candidate = env_type == 'local' and not _host_local and is_candidate(command)
+            admission = (run_bounded_sync(lambda: admit_terminal_command(command), 10,
+                                          label='terminal.sibling-admission')
+                         if sibling_candidate else None)
+            if admission is not None and admission.timed_out:
+                raise _Rejected(_error_json('Sibling admission timed out; command not run.', status='blocked'))
+            sibling_argv = admission.value if admission is not None else False
+            if sibling_argv:
+                if background or pty or workdir is not None or plan.promoted_from_foreground_timeout is not None:
+                    raise _Rejected(_error_json('Sibling control requires foreground without PTY.', status='blocked'))
+                rollout_timeout = getattr(sibling_argv, 'timeout', None)
+                if rollout_timeout:
+                    # The executor abandons a tool at its own deadline, and the root transaction would run on.
+                    # Admit a rollout only if the published outer budget contains the whole sink bound plus a
+                    # margin. An unknown budget (an executor that publishes none) refuses. Checked before
+                    # approval, so no prompt and no subprocess.
+                    from agent.deadline import current_tool_budget
+                    needed = rollout_timeout + SIBLING_ROLLOUT_OUTER_MARGIN_S
+                    budget = current_tool_budget()
+                    if budget is None or not budget.covers(needed):
+                        have = 'unknown' if budget is None else f'{budget.remaining():.0f}s'
+                        raise _Rejected(_error_json(
+                            f'Sibling rollout needs an outer tool deadline of at least {needed:.0f}s (available: {have}); '
+                            'configure timeouts.tools.sequential_call and timeouts.tools.concurrent_batch. Command not run.',
+                            status='blocked'))
+                verdict = _run_approval_guards(command, env_type, plan.config, force=force)
+                import subprocess as _sp
+                logger.info('Sibling control admitted argv=%r approval=%r', sibling_argv, verdict.note)
+                # status/restart keep the 60 s bound. A rollout request carries the protected policy's
+                # bound, sized to cover the whole operation; caller timeouts cannot shorten it.
+                sink_timeout = getattr(sibling_argv, 'timeout', None) or min(plan.effective_timeout, 60)
+                try:
+                    kwargs = dict(shell=False, capture_output=True, text=True, encoding='utf-8', errors='replace',
+                                  timeout=sink_timeout, cwd='/',
+                                  env={'PATH': '/usr/bin:/bin:/usr/sbin:/sbin', 'LANG': 'C'})
+                    completed = _sp.run(list(sibling_argv), **kwargs)
+                except _sp.TimeoutExpired:
+                    logger.warning('Sibling control timed out argv=%r; outcome unknown', sibling_argv)
+                    return json.dumps({'output': '', 'exit_code': None, 'timed_out': True,
+                                       'service_control': True, 'health_verified': False,
+                                       'outcome': 'unknown', 'error': 'Helper timed out; service operation may have taken effect. Inspect target before retrying.'})
+                logger.info('Sibling control finished argv=%r exit_code=%s', sibling_argv, completed.returncode)
+                result = json.loads(finalize_foreground_result(
+                    command=command, result={'output': completed.stdout + completed.stderr,
+                                             'returncode': completed.returncode},
+                    env=env, env_type=env_type, effective_task_id=effective_task_id,
+                    task_id=task_id, session_id=session_id, session_key=session_key,
+                    workdir=None, command_cwd='/', approval_note=verdict.note,
+                ))
+                result.update(service_control=True, health_verified=False)
+                # Unmetered on purpose: the protected helper runs on the host, not on a terminal backend.
+                return json.dumps(result)
 
             # The supervised-gateway identity probe ends in a kernel process query
             # (psutil create_time) that has wedged for the better part of an hour on

@@ -396,7 +396,11 @@ class CellAuthority:
                 identity["turn_id"] = self.turn_id
             if self.conversation_id is not None:
                 identity["conversation_id"] = self.conversation_id
-            return dispatch_sandbox_call(tool_name, tool_args, self.task_id, **identity)
+            # The copied context contains execute_code's executor budget, not the
+            # shorter cell deadline. Clear it INSIDE that copied context.
+            from agent.deadline import tool_budget
+            with tool_budget(None):
+                return dispatch_sandbox_call(tool_name, tool_args, self.task_id, **identity)
         finally:
             if previous is not None:
                 try:

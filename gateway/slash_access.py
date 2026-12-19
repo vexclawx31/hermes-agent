@@ -152,6 +152,9 @@ def policy_from_extra(extra: dict, scope: str) -> SlashAccessPolicy:
     """
     admin_key, cmd_key = _SCOPE_KEYS.get(scope, _SCOPE_KEYS["dm"])
     admin_ids = _coerce_id_list(extra.get(admin_key))
+    if not admin_ids:
+        # Agent owners (WhatsApp ``owners``) administer slash commands in every scope by default.
+        admin_ids = _coerce_id_list(extra.get("owners")) - {"*"}
     cmds = _coerce_command_list(extra.get(cmd_key))
     if scope == "dm" and not cmds:
         cmds = _coerce_command_list(extra.get("group_user_allowed_commands"))

@@ -1172,6 +1172,10 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
             rescan = profile_name in (getattr(self, "_profile_configs", None) or {})
             profile_cfg = load_platform_config_strict() if rescan else load_gateway_config()
             violation = _own_policy_open_startup_violation(profile_cfg)
+            from hermes_cli.required_hooks import required_hooks_violation
+            hooks_violation = required_hooks_violation()
+        if hooks_violation:
+            raise MultiplexConfigError(f"Profile '{profile_name}': {hooks_violation}")
         self._snapshot_profile_busy_modes(profile_name, profile_runtime_cfg)
         if violation:
             raise MultiplexConfigError(

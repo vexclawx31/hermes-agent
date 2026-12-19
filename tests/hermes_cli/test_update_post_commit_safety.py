@@ -126,6 +126,8 @@ _CHILD = textwrap.dedent('''
                "pre_update_version": None, "snapshot_id": None, "sibling_snapshots": {}, "plan": None,
                "receipt": receipt, "windows_resume": windows_resume}
     if mode == "config-ro":
+        # Fork: the skills check in a synced copy reads the settings, whose loader re-secures this folder (0700).
+        maint._sync_profiles_after_update = lambda: None
         home.chmod(0o555)  # a late filesystem failure: the profile home refuses the config write
     if mode.startswith("receipts-blocked"):
         # The receipt store fails after the commit point: its directory is now an ordinary file.

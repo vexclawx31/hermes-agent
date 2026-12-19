@@ -110,6 +110,14 @@ def _emit_on_tool_start_hook(
         logger.debug("on_tool_start hook error: %s", _hook_err)
 
 
+def _observe_refusal(function_name: str, result: Any, error_type: Optional[str]) -> None:
+    try:
+        from tools.tool_refusals import observe
+        observe(function_name, result, error_type=error_type)
+    except Exception:
+        logger.debug("tool refusal observer failed", exc_info=True)
+
+
 def _emit_post_tool_call_hook(
     *, function_name: str, function_args: dict[str, Any], result: Any,
     task_id: Optional[str] = None, session_id: Optional[str] = None, tool_call_id: Optional[str] = None,
@@ -118,7 +126,9 @@ def _emit_post_tool_call_hook(
     middleware_trace: Optional[list[dict[str, Any]]] = None, conversation_id: Optional[str] = None,
 ) -> None:
     """Emit the ``post_tool_call`` observer hook; gated on has_hook, and ok/error
-    fields are derived from the result only past that gate when status is None."""
+    fields are derived from the result only past that gate when status is None. Every tool result also
+    passes ``tools.tool_refusals.observe`` first (a no-op outside an unattended run), suppressed or not."""
+    _observe_refusal(function_name, result, error_type)
     if _post_tool_call_hook_suppressed.get():
         return
     try:
@@ -127,11 +137,12 @@ def _emit_post_tool_call_hook(
             return
         if status is None:
             status, error_type, error_message = _tool_result_observer_fields(function_name, result)
+        from gateway.session_context import turn_sender_hook_kwargs
         invoke_hook(
             "post_tool_call", tool_name=function_name, args=function_args, result=result,
             **CallIds(task_id, session_id, tool_call_id, turn_id, api_request_id, conversation_id).hook_kwargs(),
             duration_ms=duration_ms, status=status, error_type=error_type, error_message=error_message,
-            middleware_trace=list(middleware_trace or []),
+            middleware_trace=list(middleware_trace or []), **turn_sender_hook_kwargs(),
         )
     except Exception as _hook_err:
         logger.debug("post_tool_call hook error: %s", _hook_err)

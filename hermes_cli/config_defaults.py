@@ -203,6 +203,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # force on everywhere; "auto" = on for interactive coding surfaces and programmatic callers,
         # off for messaging surfaces. Doc/markdown/skill-only edits never fire.
         "verify_on_stop": False,
+        # When a turn that already used tools ends on a routine permission question ("Shall I
+        # proceed?") with no red-tier decision cited and nothing still running, nudge the agent once
+        # to continue the approved work. Off by default.
+        "stop_guard": False,
         # Inactivity warning (seconds), once per run before gateway_timeout; no interrupt. 0 = off.
         "gateway_timeout_warning": 900,
         # Max seconds any surface (CLI, TUI/Desktop, messaging gateway) blocks an agent awaiting a
@@ -1045,6 +1049,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
 
     "privacy": {
         "redact_pii": False,  # hash user IDs and strip phone numbers from LLM context
+        "recall_scope": "off",  # "attribute": label recalled authors; "enforce": per-turn sender scope on every recall path (agent/recall_scope.py)
     },
     # Text-to-speech. Each provider accepts an optional `max_text_length:` override for the
     # per-request input-character cap; omit to use the provider's documented limit (OpenAI 4096, xAI
@@ -1618,9 +1623,17 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "cron_mode": "deny",
         "single_query_mode": "deny",
         "unattended_mode": "deny",
-        # Extra rules appended to the smart-approval guardian's SYSTEM prompt, e.g. "Always ESCALATE
+        # shared_chat_mode: ask | deny — what a turn from a chat that is not one-to-one (group, channel) does
+        # when it hits an approval. ask (default) posts the request there, as before. deny posts nothing in
+        # that chat (the request shows the command or script, and anyone reading could answer it): the action
+        # is blocked at once and the agent says it needs approval one-to-one. Never approves anything.
+        "shared_chat_mode": "ask",
+        # Extra rules for the smart-approval guardian's SYSTEM prompt, e.g. "Always ESCALATE
         # commands touching /etc".
         "smart_policy": "",
+        # "append" adds smart_policy after the built-in rules; "replace" swaps the built-in rules
+        # for it (the untrusted-input preamble and APPROVE/DENY/ESCALATE contract always stay).
+        "smart_policy_mode": "append",
         # After this many consecutive guardian DENYs in a session, the deny message escalates to a
         # hard-stop (report to user / ask for /approve). Approval resets; 0 off.
         "denial_breaker_threshold": 3,
@@ -1661,9 +1674,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # Updates found are applied by auto_apply; `hermes plugins update <name>` applies one now
         # (catalog and tracked git plugins, scan-gated by that same pipeline).
         "auto_update_check_hours": 24,
-        # Unattended apply, on by default (off: `hermes plugins auto-update off` / Desktop's Plugins
-        # tab). Same scan/consent pipeline as the manual update; anything needing consent is skipped.
-        "auto_apply": True,
+        # Fork: hook name -> plugin id (or nothing). The gateway refuses to start unless each is known to
+        # this Hermes and registered (hermes_cli/required_hooks.py).
+        "required_hooks": {},
+        # Fork: off. Sealed releases change only through our own release; upstream's default is on.
+        "auto_apply": False,
         # Where third-party Python plugins run. in_process: imported into Hermes (default).
         # host: one plugin-host process per profile runs them and they reach Hermes only through
         # ctx (a crashing or hanging plugin takes down its host, which restarts; Hermes keeps

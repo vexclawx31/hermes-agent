@@ -12,6 +12,7 @@ from datetime import datetime
 from enum import Enum
 from typing import Any, Dict, List, Optional, cast
 
+from agent.plugin_author import event_plugin_author
 from gateway.session import SessionSource
 
 _UNSET_SOURCE: SessionSource = cast(SessionSource, None)
@@ -71,6 +72,18 @@ class ProcessingOutcome(Enum):
     SUCCESS = "success"
     FAILURE = "failure"
     CANCELLED = "cancelled"
+
+
+def _event_sender_key(event: Any) -> tuple[Optional[str], Optional[str]]:
+    """``(platform, user_id)`` of an event's author; ``(None, None)`` when unknown. A plugin-authored
+    event (``_plugin_author``) is keyed by that author, never by its origin's human."""
+    plugin_author = event_plugin_author(event)
+    if plugin_author is not None:
+        return plugin_author.identity
+    source = getattr(event, "source", None)
+    platform = getattr(getattr(source, "platform", None), "value", getattr(source, "platform", None))
+    user_id = getattr(source, "user_id", None) or getattr(event, "user_id", None)
+    return (str(platform) if platform else None, str(user_id) if user_id else None)
 
 
 @dataclass
@@ -173,6 +186,14 @@ class MessageEvent:
     _restored_native_input: bool = field(default=False, init=False, repr=False, compare=False)
     # Run-owned final presentation snapshot; never deserialized from ingress metadata.
     _notification_reply_muted: Optional[bool] = field(default=None, init=False, repr=False, compare=False)
+    # Set when another sender's event was merged into this one (see gateway/sender_attribution.py).
+    _mixed_senders: bool = field(default=False, init=False, repr=False, compare=False)
+    # Set when ANY other input joined this one (a merge, a steer, a redirect), the same sender's included: an
+    # automatic wake with it is no longer only a wake (gateway/session_context.turn_is_automatic_wake).
+    _input_joined: bool = field(default=False, init=False, repr=False, compare=False)
+    # Host-built author of a plugin-injected turn (agent/plugin_author.PluginAuthor). Set only by the
+    # gateway's plugin injection dispatch after construction; never from ingress metadata.
+    _plugin_author: Any = field(default=None, init=False, repr=False, compare=False)
     # The producer of this turn's input when Hermes produced it itself (``TURN_ORIGINS``), set by that
     # producer (``set_turn_origin``) and carried by its committed admission; never ingress metadata.
     _turn_origin: Optional[str] = field(default=None, init=False, repr=False, compare=False)
@@ -252,6 +273,7 @@ class MessageEvent:
         event: Optional[MessageEvent] = self
         while event is not None:
             event._turn_origin = None
+            event._input_joined = True  # only called once a person's input joined the turn
             event = getattr(event, "_rewritten_from", None)
 
     def accept_interrupt(self) -> None:
@@ -264,7 +286,14 @@ class MessageEvent:
             event = getattr(event, "_rewritten_from", None)
 
     def absorb_reply_expected(self, other: "MessageEvent") -> None:
-        """One turn now answers *other* too: an addressed message wins, then an unknown one."""
+        """One turn now answers *other* too: an addressed message wins, then an unknown one.
+        Every merge site calls this, so it also marks a merge across senders: the persisted row
+        can then no longer be attributed to this event's sender alone."""
+        if other is not self:
+            self._input_joined = True
+        if other is not self and (getattr(other, "_mixed_senders", False)
+                                  or _event_sender_key(other) != _event_sender_key(self)):
+            self._mixed_senders = True
         if self.reply_expected is not True and other.reply_expected is not False:
             self.reply_expected = other.reply_expected
 

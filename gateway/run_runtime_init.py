@@ -149,6 +149,9 @@ class GatewayRuntimeInitMixin:
         self._primary_profile_name = (
             "default" if getattr(self.config, "multiplex_profiles", False) else launch
         )
+        # Fork (dedicated ingress identity): capture the launch profile's identity for ingress binding.
+        from gateway.ingress_identity import capture_launch
+        capture_launch(self)
         # Failed-to-connect platforms for background reconnection: Platform -> {config, attempts, next_retry}
         self._failed_platforms: Dict[Platform, Dict[str, Any]] = {}
         # Strong refs to detached fatal-error handler tasks so the loop can't GC them mid-run.

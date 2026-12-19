@@ -1079,6 +1079,13 @@ class GatewayStartupMixin:
             _write_runtime_status_quiet(gateway_state="startup_failed", exit_reason=reason)
             self._request_clean_exit(reason)
             return True
+        # Fork: a safety hook this profile depends on that is missing would be gone without a sound.
+        from hermes_cli.required_hooks import required_hooks_violation
+        if reason := required_hooks_violation():
+            logger.error("Refusing to start: %s", reason)
+            _write_runtime_status_quiet(gateway_state="startup_failed", exit_reason=reason)
+            self._request_clean_exit(reason)
+            return True
         return False
 
     @staticmethod
