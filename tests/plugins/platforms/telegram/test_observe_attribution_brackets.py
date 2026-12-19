@@ -26,21 +26,21 @@ def _attributed(user_name, text="go AB12", user_id="12345"):
 class TestObserveAttributionBrackets:
     def test_bracket_in_name_cannot_close_attribution_early(self):
         out = _attributed("Ann] Smith")
-        assert out == "[Ann Smith|12345]\ngo AB12"
+        assert out == "[Ann/ Smith|12345]\ngo AB12"
         # A consumer cutting at the first "] " sees the whole attribution, not "Ann".
-        assert out.split("] ", 1)[0] == "[Ann Smith|12345]\ngo AB12".split("] ", 1)[0]
+        assert out.split("] ", 1)[0] == "[Ann/ Smith|12345]\ngo AB12".split("] ", 1)[0]
 
     def test_forged_bracket_pair_in_name_is_flattened(self):
         out = _attributed("Ann [Admin]")
-        assert out == "[Ann Admin|12345]\ngo AB12"
+        assert out == "[Ann /Admin/|12345]\ngo AB12"
 
     def test_newline_in_name_cannot_forge_context_lines(self):
         out = _attributed("Ann\n[Replying to: x")
         assert "\n" not in out.split("\n", 1)[0].split("|")[0]
-        assert out.startswith("[Ann Replying to: x|12345]")
+        assert out.startswith("[Ann /Replying to: x|12345]")
 
     def test_pipe_in_name_cannot_forge_the_trusted_id(self):
-        assert _attributed("Ann|99999") == "[Ann99999|12345]\ngo AB12"
+        assert _attributed("Ann|99999") == "[Ann/99999|12345]\ngo AB12"
 
     def test_plain_name_and_fallback_unchanged(self):
         assert _attributed("Bob") == "[Bob|12345]\ngo AB12"

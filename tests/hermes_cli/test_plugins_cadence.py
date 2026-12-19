@@ -152,11 +152,11 @@ def test_marker_write_skips_a_deleted_or_renamed_profile_home(tmp_path, monkeypa
 
 
 @pytest.mark.parametrize('raw, expected', [('false', False), ('"false"', False), ('"no"', False),
-                                           ('"0"', False), ('true', True), ('"true"', True), (None, True)])
+                                           ('"0"', False), ('true', True), ('"true"', True), (None, False)])
 def test_auto_apply_reads_quoted_words_as_the_word(tmp_path, monkeypatch, raw, expected):
     """`hermes config set plugins.auto_apply '"false"'` and a hand-edited `auto_apply: "false"`
     store the STRING "false"; a raw bool() read it as enabled and applied updates unattended.
-    A config that never set the key (None) gets the default: on."""
+    A config that never set the key (None) gets the default: off in the fork."""
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
     body = 'plugins:\n  clone_timeout_seconds: 300\n' if raw is None else f'plugins:\n  auto_apply: {raw}\n'
     (tmp_path / 'config.yaml').write_text(body, encoding='utf-8')

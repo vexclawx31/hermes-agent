@@ -392,6 +392,8 @@ class GatewayInboundHooksMixin:
             session_entry = await self.async_session_store.lookup_by_session_key(
                 self._session_key_for_source(source))
         _plugin_context = build_session_context(source, self.config, session_entry)
+        # Fork (#28/#33): the trusted-ingress binding in _session_env_scope reads the raw event from here.
+        _plugin_context._ingress_event = event
         if session_entry is None:
             _plugin_context.session_key = self._session_key_for_source(source)
         user_args = event.get_command_args().strip() if args is None else args

@@ -18,6 +18,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
+from agent.agent_init_params import _GATEWAY_IDENTITY_PARAMS
 from agent.i18n import t
 from agent.prompt_cache_scope import conversation_id, resolve_prompt_cache_scope_safe
 from agent.thread_scoped_output import thread_scoped_silence
@@ -1037,6 +1038,9 @@ def _fork_init_kwargs(agent: Any, rt: dict[str, Any], routed: bool, max_iteratio
         "enabled_toolsets": getattr(agent, "enabled_toolsets", None),
         "disabled_toolsets": getattr(agent, "disabled_toolsets", None), "skip_memory": True,
     }
+    # The parent chat's audience: the fork's memory tool calls go through filter_builtin_memory
+    # (agent/builtin_memory_gate.py), which must judge them by the chat that triggered the review.
+    kwargs.update({name: getattr(agent, f"_{name}", None) for name in _GATEWAY_IDENTITY_PARAMS})
     if isinstance(rt.get("max_tokens"), int):
         kwargs["max_tokens"] = rt["max_tokens"]
     if isinstance(rt.get("command"), str) and rt["command"]:
@@ -1088,8 +1092,13 @@ def build_cache_parity_fork(
         _warn_ignored_reasoning_effort(agent, task_cfg)
     # Read once: the effort and the route verdicts that decide its wire form must come from one capture.
     from agent.voice_turn_route import review_reasoning
+    from hermes_cli.toolset_scope import inherited_ceiling_platform
+    from tools.toolsets import ceiling_platform_of
     voice = None if _routed else review_reasoning(agent)
-    review_agent: Any = AIAgent(**_fork_init_kwargs(agent, _rt, _routed, max_iterations, task_cfg, voice))
+    # The fork keeps the plugin toolset ceiling of the session it reviews (a delegated child's is its
+    # parent's, not "subagent"), so late-registered plugin toolsets are judged as that session judges them.
+    with inherited_ceiling_platform(ceiling_platform_of(agent)):
+        review_agent: Any = AIAgent(**_fork_init_kwargs(agent, _rt, _routed, max_iterations, task_cfg, voice))
     if voice:
         from agent.route_verdicts import apply_route_verdicts
         apply_route_verdicts(review_agent, copy.deepcopy(voice["verdicts"]))
@@ -1107,6 +1116,9 @@ def build_cache_parity_fork(
     # indistinguishable from live turns (#118693).
     review_agent._turn_origin = write_origin
     review_agent._memory_store = agent._memory_store
+    # The shared store is bound to the parent's recall-scope partition: the fork binds the same
+    # scope, or its turn start would rebind (and blank) the parent's memory (agent/recall_scope.py).
+    review_agent._recall_scope = getattr(agent, "_recall_scope", None)
     review_agent._memory_enabled = agent._memory_enabled
     review_agent._user_profile_enabled = agent._user_profile_enabled
     review_agent._memory_nudge_interval = review_agent._skill_nudge_interval = 0

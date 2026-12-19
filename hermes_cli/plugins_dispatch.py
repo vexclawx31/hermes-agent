@@ -46,6 +46,10 @@ _HOOK_TIMEOUT_BOUNDED_HOOKS: set[str] = {
     "pre_auxiliary_call", "post_auxiliary_call", "pre_verify", "pre_background_review", "on_session_start", "on_session_end", "on_session_open",
     # Fail-open consumer on every inbound gateway message: a hung plugin must not stall the profile.
     "post_gateway_admission",
+    # Pre-gating archive observer on every inbound WhatsApp group message.
+    "whatsapp_transport_event",
+    # Outbound send policy: a timed-out policy plugin gives no verdict, which an enforcing policy refuses.
+    "authorize_outbound_send",
     # Observer on every local session's commands, fired by the gateway (gateway/session_commands.py).
     "pre_command",
     # Fires inside the compression commit window (lease held): a hung plugin must not wedge the session.
@@ -58,8 +62,19 @@ _HOOK_CALL_IDENTITY_FIELDS: dict[str, tuple[str, ...]] = {
     "pre_command": ("session_key",), "post_compaction": ("session_id",), "on_session_open": ("session_id",),
 }
 
-# Policy hooks: timeout / still-running must fail closed (block the tool).
-_HOOK_TIMEOUT_FAIL_CLOSED_HOOKS: set[str] = {"pre_tool_call"}
+# Policy hooks: timeout / still-running / raising must fail closed: a block directive stands in for
+# the missing verdict (pre_tool_call blocks the tool; filter_builtin_memory omits the memory block).
+_HOOK_TIMEOUT_FAIL_CLOSED_HOOKS: set[str] = {"pre_tool_call", "filter_builtin_memory"}
+# Chained transform hooks -> the payload field each stage rewrites. Callbacks run in priority order
+# (higher first, ties in registration order); each receives the previous stage's text in that field
+# plus ``chain_position``/``chain_length``. A non-empty string replaces the text; None/empty, a raise
+# or a timeout leaves it unchanged and the chain goes on. ``invoke_hook`` returns ``[final]`` when any
+# stage replaced the text, else ``[]``, so "first result wins" callers see the whole chain's output.
+# Timeouts stay per callback (``plugins.hook_callback_timeout``); there is no whole-chain deadline.
+# A stage registered with ``fail_closed_text`` (a guard) fails closed instead: when it raises, times
+# out or cannot start (still running for this turn, abandoned-worker cap), that text replaces the
+# incoming text. Such a stage is never put in the post-timeout suppression window; it runs every call.
+_HOOK_CHAINED_HOOKS: dict[str, str] = {"transform_llm_output": "response_text"}
 # Documented parent-thread serialization contract — never run on a timeout worker (hooks.md).
 _HOOK_CALLER_THREAD_HOOKS: set[str] = {"subagent_stop"}
 # After a timeout, suppress the same callback this long so a hung hook cannot pile up threads.
@@ -223,7 +238,7 @@ def _hook_call_identity(kwargs: dict[str, Any], hook_name: str = "") -> Optional
     payload; nothing new is plumbed. Deliberately not ``api_request_id`` — one API request
     carries many tool calls, which would re-collapse the keys.
     """
-    for field in _HOOK_CALL_IDENTITY_FIELDS.get(hook_name, ("tool_call_id", "turn_id")):
+    for field in _HOOK_CALL_IDENTITY_FIELDS.get(hook_name, ("tool_call_id", "turn_id", "call_id")):
         value = kwargs.get(field)
         if isinstance(value, str) and value:
             return value
@@ -274,6 +289,11 @@ def resolve_plugin_command_result(result: Any) -> Any:
     return outcome.get("value")
 
 
+class HeldTransforms(tuple):
+    """A held turn's transform callbacks, with the ``fail_closed_text`` each had when the turn started."""
+    fail_closed_texts: dict[int, str] = {}
+
+
 class PluginDispatchMixin:
     _hook_owners: dict[tuple[str, int], str]
 
@@ -321,7 +341,7 @@ class PluginDispatchMixin:
         # unrelated adapter payloads into one monolithic compatibility contract.
         if hook_name != "gateway_platform_event":
             kwargs.setdefault("telemetry_schema_version", OBSERVER_SCHEMA_VERSION)
-        return self._run_hook_callbacks(hook_name, self._hooks.get(hook_name, []), kwargs)
+        return self._run_hook_callbacks(hook_name, self.iter_hook_callbacks(hook_name), kwargs)
 
     def _tracked_hook_owner(self, hook_name: str, cb: Callable) -> Optional[str]:
         """Return the owning plugin id recorded by :meth:`track_hook`, or ``None`` if untracked."""
@@ -357,6 +377,8 @@ class PluginDispatchMixin:
         results: list[Any] = []
         timeout = _resolve_hook_callback_timeout()
         use_timeout = _hook_uses_callback_timeout(hook_name, timeout)
+        if hook_name in _HOOK_CHAINED_HOOKS:
+            return self._invoke_hook_chain(hook_name, callbacks, kwargs, timeout if use_timeout else None, failed)
         fail_closed = hook_name in _HOOK_TIMEOUT_FAIL_CLOSED_HOOKS
         for cb in callbacks:
             try:
@@ -383,6 +405,53 @@ class PluginDispatchMixin:
                     results.append(_policy_error_block_directive(
                         hook_name, cb, exc, owner=self._tracked_hook_owner(hook_name, cb)))
         return results
+
+    def _invoke_hook_chain(self, hook_name: str, callbacks: Any, kwargs: dict[str, Any], timeout: Optional[float],
+                           failed: Optional[list] = None) -> list[Any]:
+        """Run a ``_HOOK_CHAINED_HOOKS`` hook as a chain (contract on that table) over ``callbacks``, the
+        priority-ordered live set (``iter_hook_callbacks``) or a held turn's snapshot (``held_transforms``).
+        A stage that raised or timed out without a ``fail_closed_text`` is appended to ``failed``."""
+        field = _HOOK_CHAINED_HOOKS[hook_name]
+        held_texts = getattr(callbacks, "fail_closed_texts", {})  # a reload clears the live table, not the snapshot
+        callbacks = tuple(callbacks)
+        value, replaced = kwargs.get(field), False
+        for position, cb in enumerate(callbacks):
+            payload = {**kwargs, field: value, "chain_position": position, "chain_length": len(callbacks)}
+            fallback = held_texts.get(id(cb), self._hook_fail_closed_texts.get((hook_name, id(cb))))
+            try:
+                ret = (self._run_hook_callback_bounded(hook_name, cb, payload, timeout, suppress=fallback is None)
+                       if timeout is not None else self._invoke_hook_callback(cb, payload))
+            except (Exception, SystemExit) as exc:  # health: allow BLE001 -- per-callback isolation, same contract as invoke_hook
+                self._report_hook_failure(hook_name, cb, payload, exc)
+                ret = _HOOK_SKIPPED
+            if ret is _HOOK_SKIPPED and fallback is None and failed is not None:
+                failed.append(cb)
+            if ret is _HOOK_SKIPPED and fallback is not None:
+                logger.warning("Hook '%s' fail-closed stage %s gave no verdict; using its fail_closed_text",
+                               hook_name, getattr(cb, "__name__", repr(cb)))
+                ret = fallback
+            if isinstance(ret, str) and ret:
+                value, replaced = ret, True
+        return [value] if replaced else []
+
+    def _set_hook_options(
+        self, hook_name: str, callback: Callable, priority: int, fail_closed_text: Optional[str] = None,
+    ) -> None:
+        """Record *callback*'s dispatch priority (higher runs first; 0 = default) and, for a chained
+        hook, its ``fail_closed_text`` (contract on ``_HOOK_CHAINED_HOOKS``)."""
+        if isinstance(priority, bool) or not isinstance(priority, int):
+            raise TypeError("hook priority must be an int")
+        if fail_closed_text is not None:
+            if not isinstance(fail_closed_text, str) or not fail_closed_text:
+                raise TypeError("fail_closed_text must be a non-empty str or None")
+            if hook_name not in _HOOK_CHAINED_HOOKS:
+                raise ValueError(f"fail_closed_text applies only to chained hooks ({', '.join(_HOOK_CHAINED_HOOKS)})")
+        key = (hook_name, id(callback))
+        for table, setting in ((self._hook_priorities, priority), (self._hook_fail_closed_texts, fail_closed_text)):
+            if setting:
+                table[key] = setting
+            else:
+                table.pop(key, None)
 
     def _report_hook_failure(
         self, hook_name: str, cb: Callable, kwargs: dict[str, Any], exc: BaseException, *, surface: str = "Hook"
@@ -413,12 +482,14 @@ class PluginDispatchMixin:
             ", ".join(sorted(kwargs)) or "no fields")
 
     def _run_hook_callback_bounded(
-        self, hook_name: str, cb: Callable, kwargs: dict[str, Any], timeout: float
+        self, hook_name: str, cb: Callable, kwargs: dict[str, Any], timeout: float, *, suppress: bool = True,
     ) -> Any:
         """Run one callback on a daemon worker with a wall-clock cap; ``_HOOK_SKIPPED`` when
         suppressed, still running for this call id, over the abandoned-worker cap, timed out
         (worker abandoned, never joined), or the worker could not be started. Exceptions
-        propagate."""
+        propagate. ``suppress=False`` (fail-closed chain stages) never opens the post-timeout
+        suppression window, so the callback is retried on every call; the abandoned-worker cap
+        still bounds its threads."""
         callback_name = _hook_callback_name(cb)
         owner_label = self._hook_owner_label(hook_name, cb)
         # Suppression is a fact about the CALLBACK — a hung one must keep its back-off —
@@ -487,8 +558,9 @@ class PluginDispatchMixin:
         if not done.wait(timeout=timeout):  # do not join — that would reintroduce the hang
             with self._hook_timeout_lock:
                 # See #6622.
-                self._hook_timeout_suppressed_until[suppression_key] = (
-                    time.monotonic() + self._hook_timeout_suppression_seconds)
+                if suppress:
+                    self._hook_timeout_suppressed_until[suppression_key] = (
+                        time.monotonic() + self._hook_timeout_suppression_seconds)
                 # The worker may have finished (and released its token) between the wait
                 # expiring and this lock; recording it as abandoned then would block the
                 # callback for that call id until reload with no thread behind it.
@@ -667,7 +739,10 @@ class PluginDispatchMixin:
         with self._discovery_lock:
             if not any(r.hold_stream for owned in self._ownership_ledger.values() for r in owned):
                 return ()
-            return tuple(self._hooks.get(STREAM_HOLDING_HOOK, []))
+            callbacks = HeldTransforms(self.iter_hook_callbacks(STREAM_HOLDING_HOOK))  # the chain's order (#50)
+            callbacks.fail_closed_texts = {id(cb): text for cb in callbacks if (
+                text := self._hook_fail_closed_texts.get((STREAM_HOLDING_HOOK, id(cb)))) is not None}
+            return callbacks
 
     def run_held_transforms(self, callbacks: tuple[Callable, ...], **kwargs: Any) -> tuple[Optional[str], bool]:
         """Run a held turn's snapshotted transforms: ``(rewrite, failed)``. ``rewrite`` is the first
@@ -696,13 +771,15 @@ class PluginDispatchMixin:
         (the coroutine is cancelled, not abandoned); a timed-out ``pre_tool_call`` fails closed.
         """
         from hermes_cli.plugins import _resolve_hook_callback_timeout
+        if hook_name in _HOOK_CHAINED_HOOKS:  # one chain contract; async stages resolve as on the sync path
+            return self.invoke_hook(hook_name, **kwargs)
         if hook_name != "gateway_platform_event":
             kwargs.setdefault("telemetry_schema_version", OBSERVER_SCHEMA_VERSION)
         results: list[Any] = []
         timeout = _resolve_hook_callback_timeout()
         use_timeout = _hook_uses_callback_timeout(hook_name, timeout)
         fail_closed = hook_name in _HOOK_TIMEOUT_FAIL_CLOSED_HOOKS
-        for cb in self._hooks.get(hook_name, []):
+        for cb in self.iter_hook_callbacks(hook_name):
             callback_name = _hook_callback_name(cb)
             try:
                 ret = cb(**self._hook_callback_kwargs(cb, kwargs))
@@ -729,12 +806,16 @@ class PluginDispatchMixin:
         return results
 
     def iter_hook_callbacks(self, hook_name: str) -> tuple[Callable, ...]:
-        """Return a stable snapshot of callbacks registered for a hook."""
+        """Snapshot of a hook's callbacks in dispatch order: higher ``priority`` first, ties (and
+        every default-0 callback) in registration order."""
         from agent.safe_worker_policy import safe_worker_enabled
 
         if safe_worker_enabled():
             return ()
-        return tuple(self._hooks.get(hook_name, ()))
+        callbacks = tuple(self._hooks.get(hook_name, ()))
+        if not self._hook_priorities:
+            return callbacks
+        return tuple(sorted(callbacks, key=lambda cb: -self._hook_priorities.get((hook_name, id(cb)), 0)))
 
     def render_system_prompt_sections(
         self, session_info: Mapping[str, Any]
