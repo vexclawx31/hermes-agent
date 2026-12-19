@@ -1109,9 +1109,9 @@ def _confirmed_not_standalone(home: Path) -> bool:
     and wrong for "may I write its database": here anything unreadable or malformed is not a confirmation."""
     if home == _get_default_hermes_home().resolve():
         return True  # the default profile is the host, whatever its config says
-    from hermes_yaml import safe_load
-    try:  # the file itself: the shared readers turn a malformed document into an empty one
-        config = safe_load((home / "config.yaml").read_text(encoding="utf-8-sig"))
+    from hermes_cli.config_backend import read_config_doc
+    try:  # the document itself: ``read_user_config_raw`` turns a malformed one into an empty one
+        config = read_config_doc(home / "config.yaml")
     except FileNotFoundError:
         return True
     except Exception:  # health: allow BLE001 -- any failure to read it leaves the owner unknown
