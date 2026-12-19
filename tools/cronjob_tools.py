@@ -48,6 +48,7 @@ from cron.job_args import (
     _apply_continuity,
     _canonical_skills,
     _clean_str_list,
+    _changer_from_context,
     _format_job,
     _gateway_liveness_notice,
     _local_delivery_notice,
@@ -703,7 +704,8 @@ def _with_guidance(result: dict[str, Any], job: dict[str, Any], deliver: Optiona
     _notes = _mode_guidance_notes(job, deliver)
     if _notes:
         result["guidance"] = _notes
-    return result
+    from tools.cronjob_preflight import attach  # dry run: "this won't work because X", told at once
+    return attach(result, job)
 
 
 def _action_create(a: dict[str, Any]) -> str:
@@ -777,6 +779,11 @@ def _action_create(a: dict[str, Any]) -> str:
     except CronSchedulerRegistrationError as exc:
         _partial = exc.to_dict()
         return tool_error(_partial.pop("error"), success=False, **_partial)
+    _changer = _changer_from_context()
+    if _changer["platform"] not in ("local", "cron", "api_server") and not _changer["user_id"]:
+        # ``origin`` (where results go) names the turn's route user. Nobody verified that they asked for this job,
+        # so it must not be trusted as theirs (cron/job_trust.py counts the last changer too).
+        job = update_job(job["id"], {"last_changed_by": _changer}) or job
     _create_message = " ".join(filter(None, (f"Cron job '{job['name']}' created.",
         "Created PAUSED — resume to schedule, or explicitly run now." if not job.get("enabled", True) else None,
         _local_delivery_notice(job, deliver))))
@@ -834,6 +841,8 @@ def _action_run(job: dict[str, Any], a: dict[str, Any]) -> str:
         scan_error = _scan_cron_prompt(extra_prompt)
         if scan_error:
             return tool_error(scan_error, success=False)
+    # A manual run's output comes back to whoever ran it: record them like an edit (cron/job_trust.py).
+    job = update_job(job_id, {"last_changed_by": _changer_from_context()}) or job
     # Primary-routed satellite delivery has no sender outside the gateway: hand the run to its ticker.
     handed_off = _hand_off_primary_routed_run(job, extra_prompt=extra_prompt)
     if handed_off is not None:
@@ -1054,6 +1063,7 @@ def _action_update(job: dict[str, Any], a: dict[str, Any]) -> str:
                                           _pick(updates, job, "deliver"), _pick(updates, job, "failure_deliver"))
     if inbox_error:
         return tool_error(inbox_error, success=False)
+    updates["last_changed_by"] = _changer_from_context()
     updated = update_job(job["id"], updates)
     _notify_provider_jobs_changed_safe()
     if updated is None:
@@ -1161,9 +1171,28 @@ def cronjob(
         handler = _JOB_ACTIONS.get(normalized)
         if handler is None:
             return tool_error(f"Unknown cron action '{action}'", success=False)
+        if refusal := _scoped_job_refusal(job, normalized, a):
+            return refusal
         return handler(job, a)
     except Exception as e:
         return tool_error(str(e), success=False)
+
+
+def _scoped_job_refusal(job: dict[str, Any], action: str, a: dict[str, Any]) -> Optional[str]:
+    """A job that declares ``recall_scope`` runs with that person's or chat's recall
+    (agent/recall_scope.py), so under enforcement the model may not repoint or trigger it: no
+    edits, removal or manual runs. It is managed in jobs.json by its owner instead."""
+    if not job.get("recall_scope"):
+        return None
+    from agent.recall_scope import enforcement_enabled
+    if not enforcement_enabled():
+        return None
+    if action in ("update", "remove", "run", "run_now", "trigger"):
+        # A run's output comes back into the conversation that triggered it, whatever its audience.
+        return tool_error(
+            f"Job '{job.get('id')}' has a recall scope (sender attribution is enforced): it can be "
+            "listed here, but not run, changed or removed; it runs on its schedule.", success=False)
+    return None
 
 
 def _script_description(home: str) -> str:

@@ -146,6 +146,30 @@ def _authorize_relay_target(platform_name: str, chat_id, thread_id=None, *,
         )
 
 
+def _pre_resolution_result(platform_name, chat_id, thread_id, message):
+    """An early tool result before any target resolution, or None to continue. The outbound policy checks the RAW
+    target first, because resolving a Slack user target opens a conversation (conversations.open) even if the
+    send is then refused; then a cron job's duplicate send is skipped."""
+    from gateway.outbound_policy import authorize_outbound
+    denial = authorize_outbound(platform_name, action="send", chat_id=chat_id, thread_id=thread_id, text=message,
+                                path="core", stage="target")
+    if denial:
+        return tool_error(denial)
+    duplicate_skip = _maybe_skip_cron_duplicate_send(platform_name, chat_id, thread_id)
+    return json.dumps(duplicate_skip) if duplicate_skip else None
+
+
+def _resolved_egress_denial(platform_name, chat_id, thread_id, pconfig, message):
+    """The relay-attestation refusal, then the outbound policy's refusal, for the RESOLVED destination; or None."""
+    relay_denial = _authorize_relay_target(platform_name, chat_id, thread_id,
+                                           native_token=getattr(pconfig, "token", None))
+    if relay_denial:
+        return relay_denial
+    from gateway.outbound_policy import authorize_outbound
+    return authorize_outbound(platform_name, action="send", chat_id=chat_id, thread_id=thread_id, text=message,
+                              path="core", stage="resolved")
+
+
 def _handle_send(args):
     target, message = args.get("target", ""), args.get("message", "")
     if not target or not message:
@@ -186,8 +210,8 @@ def _handle_send(args):
         if err:
             return tool_error(err)
         thread_id = thread_id if thread_id is not None else home_thread_id
-    if duplicate_skip := _maybe_skip_cron_duplicate_send(platform_name, chat_id, thread_id):
-        return json.dumps(duplicate_skip)
+    if early_result := _pre_resolution_result(platform_name, chat_id, thread_id, cleaned_message):
+        return early_result
     # Slack: resolve user targets to DM channel IDs before sending. _parse_target_ref emits internal
     # ``user:U...`` / ``user_name:@handle`` targets; a bare U... id can also arrive from session metadata or
     # the home-channel config. All are opened via conversations.open (fixes #19236).
@@ -205,8 +229,7 @@ def _handle_send(args):
     # turns those cases red.
     # thread_id is part of the DESTINATION: on Discord the thread is the literal
     # REST target, so an attested parent must not vouch for an arbitrary thread.
-    _relay_denial = _authorize_relay_target(platform_name, chat_id, thread_id,
-                                            native_token=getattr(pconfig, "token", None))
+    _relay_denial = _resolved_egress_denial(platform_name, chat_id, thread_id, pconfig, cleaned_message)
     if _relay_denial:
         return tool_error(_relay_denial)
 
@@ -562,8 +585,10 @@ async def _send_chunks(chunks, send_one):
     # text-only sends arrived with a red padlock because they took the raw-HTTP standalone path). The
     # adapter reuses the live gateway's E2EE session when available (#46310) and falls back to an
     # encryption-aware ephemeral adapter for standalone/cron. ---
+    sent_ids: list[str] = []
     for i, chunk in enumerate(chunks):
         result = await send_one(chunk, i == len(chunks) - 1)
+        sent_ids.extend(result_message_ids(result))
         if isinstance(result, dict) and result.get("error"):
             if outcome.has_landed:
                 result = outcome.failure(result)
@@ -571,7 +596,22 @@ async def _send_chunks(chunks, send_one):
         outcome.landed(result.get("message_id") if isinstance(result, dict) else None)
     if isinstance(result, dict) and not result.get("error"):
         result = {**result, **outcome.split_fields()}
+    # Every chunk's message IDs, not just the last one's: earlier chunks are on screen too, also after a failure.
+    # Only when the last result doesn't already name them all, so a single-chunk result keeps its shape.
+    sent_ids = list(dict.fromkeys(sent_ids))
+    if isinstance(result, dict) and sent_ids and result_message_ids(result) != sent_ids:
+        result = {**result, "message_ids": sent_ids}
     return result
+
+
+def result_message_ids(result) -> list[str]:
+    """The provider message IDs a send result names: ``message_ids`` if present, else ``message_id``."""
+    if not isinstance(result, dict):
+        return []
+    ids = result.get("message_ids")
+    if not isinstance(ids, list):
+        ids = [result.get("message_id")]
+    return [str(i) for i in ids if i]
 
 
 def _platform_max_length(platform):

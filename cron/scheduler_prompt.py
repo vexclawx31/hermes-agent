@@ -138,10 +138,54 @@ def _clip_to_context_budget(text: str) -> str:
     return f"{text[:keep]}\n\n[... {omitted} chars omitted ...]\n\n{text[-keep:]}"
 
 
+_RECALL_SCOPE_HEADER = "**Recall scope:** "
+
+
+def recall_scope_header_line(job: dict) -> str:
+    """Run-document header line recording the scope a run ran under ("" when it has none)."""
+    from agent.recall_scope import scope_from_patterns
+    scope = scope_from_patterns(job.get("recall_scope"))
+    return f"{_RECALL_SCOPE_HEADER}{scope.key()}\n" if scope is not None else ""
+
+
+def _recorded_recall_scope(header: str):
+    """The scope a past run recorded in its header, or None (legacy or unscoped run)."""
+    from agent.recall_scope import scope_from_patterns
+    for line in header.splitlines():
+        if line.startswith(_RECALL_SCOPE_HEADER):
+            return scope_from_patterns(line[len(_RECALL_SCOPE_HEADER):].strip().split("|"))
+    return None
+
+
+def _context_source_allowed(job: dict, source_job_id: str) -> bool:
+    """A job reads only the outputs of jobs made by the same person (cron/job_trust.py). A skipped source counts
+    as a refusal in this run, so a silent run tells the owner why."""
+    from cron.job_trust import may_read_output
+    from cron.jobs import get_job
+    from tools.tool_refusals import observe
+    source = get_job(source_job_id) or {"id": source_job_id}
+    if may_read_output(job, source):
+        return True
+    reason = f"context_from job {source_job_id} belongs to someone else, so its output was not included"
+    logger.warning("context_from: job_id=%r: %s", job.get("id"), reason)
+    observe("context_from", {"refused": True, "error": reason})
+    return False
+
+
 def _inject_context_from(job: dict, prompt: str) -> tuple[str, bool]:
-    """Prepend the latest output of each ``context_from`` job; returns ``(prompt, injected)``."""
+    """Prepend the latest output of each ``context_from`` job; returns ``(prompt, injected)``.
+
+    Under recall-scope enforcement (agent/recall_scope.py) an output is eligible only if the scope
+    its run RECORDED is covered by this job's scope; legacy outputs record none and are skipped."""
     context_from = job.get("context_from")
     if not context_from:
+        return prompt, False
+    from agent.recall_scope import enforcement_enabled, scope_from_patterns
+    enforced = enforcement_enabled()
+    current_scope = scope_from_patterns(job.get("recall_scope")) if enforced else None
+    if enforced and current_scope is None:
+        logger.info("context_from: job_id=%r has no recall scope under enforcement; nothing injected",
+                    job.get("id"))
         return prompt, False
     from cron.jobs import get_cron_output_dir
     output_dir = get_cron_output_dir()
@@ -153,6 +197,8 @@ def _inject_context_from(job: dict, prompt: str) -> tuple[str, bool]:
         if isinstance(source_job_id, str) and source_job_id.strip().lower() == "self":
             source_job_id = str(job.get("id") or "")
         is_self = source_job_id == job.get("id")
+        if not is_self and not _context_source_allowed(job, source_job_id):
+            continue
         # Traversal guard — valid job IDs are hex strings.
         if not source_job_id or not all(c in "0123456789abcdef" for c in source_job_id):
             logger.warning(
@@ -179,6 +225,10 @@ def _inject_context_from(job: dict, prompt: str) -> tuple[str, bool]:
                 )
                 if not candidate.strip() or silent_audit:
                     continue
+                if enforced:
+                    recorded = _recorded_recall_scope(header)
+                    if recorded is None or not current_scope.covers(recorded):
+                        continue  # unknown or wider provenance: never injected
                 answer = _archive_answer(candidate)
                 if answer is None:
                     continue  # [SILENT]/blank response — try an older archive
@@ -372,7 +422,9 @@ def _build_job_prompt(
         prompt = f"{notepad_section}{prompt}"
         has_injected_data = True
 
-    prompt = _CRON_HINT + _run_time_line(job) + prompt
+    # This run's own identity, so a follow-up can bind to it (`hermes cron runs --id <execution_id>`).
+    run_line = f"[Cron run: job_id {job.get('id')}, execution_id {job['execution_id']}]\n\n" if job.get("execution_id") else ""
+    prompt = _CRON_HINT + _run_time_line(job) + run_line + prompt
     skill_names = _job_skill_names(job)
     if not skill_names:
         return _scan_assembled_cron_prompt(

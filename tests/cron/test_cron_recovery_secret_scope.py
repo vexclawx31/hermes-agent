@@ -141,6 +141,13 @@ def test_recovery_reads_the_owning_profiles_home_channel(tmp_path, monkeypatch, 
         return value
 
     monkeypatch.setattr(scheduler_delivery, '_home_env_lookup', observed)
+    real_thread = scheduler_delivery._origin_delivery_thread
+
+    def thread_after_a_home_lookup(origin):  # fork: a Slack origin keeps its thread without this lookup
+        scheduler_delivery._get_home_target_chat_id('slack')
+        return real_thread(origin)
+
+    monkeypatch.setattr(scheduler_delivery, '_origin_delivery_thread', thread_after_a_home_lookup)
     token = secret_scope.set_multiplex_context(True)
     try:
         with _profile_cron_scope(secondary):

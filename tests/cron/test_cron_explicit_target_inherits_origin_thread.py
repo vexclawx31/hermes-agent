@@ -43,12 +43,13 @@ def _resolved(job):
     return targets[0]
 
 
-def test_telegram_chat_only_target_inherits_origin_topic_thread():
-    """The reported bug: chat-only target on the origin chat keeps the DM-topic thread."""
+def test_chat_only_telegram_target_posts_top_level():
+    """Fork: a job aimed at a whole chat posts there; only ``deliver: origin`` follows the thread it came from."""
     target = _resolved(_job("telegram:167384518", TELEGRAM_ORIGIN))
     assert target["platform"] == "telegram"
     assert target["chat_id"] == "167384518"
-    assert target["thread_id"] == "631677"
+    assert target["thread_id"] is None
+    assert _resolved(_job("origin", TELEGRAM_ORIGIN))["thread_id"] == "631677"
 
 
 def test_explicit_thread_in_target_wins_over_origin():
@@ -94,27 +95,17 @@ def test_stale_slack_per_message_thread_is_not_inherited(monkeypatch):
     assert target["thread_id"] is None
 
 
-def test_genuine_slack_thread_on_a_non_home_chat_is_still_inherited(monkeypatch):
-    """Removing the Slack-only gate must not weaken Slack: a real thread on a non-home chat is
-    a location and keeps being inherited."""
+def test_a_slack_thread_is_followed_by_origin_and_not_by_a_channel_target(monkeypatch):
+    """Fork: the same rule on Slack."""
     monkeypatch.setattr(sd, "_get_home_target_chat_id", lambda platform: "DHOME")
     origin = {"platform": "slack", "chat_id": "C0TEAM", "thread_id": "1700000000.000100"}
     target = _resolved(_job("slack:C0TEAM", origin))
-    assert target["thread_id"] == "1700000000.000100"
+    assert target["thread_id"] is None
+    assert _resolved(_job("origin", origin))["thread_id"] == "1700000000.000100"
 
 
-def test_origin_thread_is_stale_keeps_its_slack_scope(monkeypatch):
-    """The stale-key heuristic must stay Slack-only — on Telegram a DM-topic id IS a lane."""
-    monkeypatch.setattr(sd, "_get_home_target_chat_id", lambda platform: "167384518")
-    assert sd._origin_thread_is_stale(TELEGRAM_ORIGIN) is False
-    assert sd._origin_thread_is_stale(
-        {"platform": "slack", "chat_id": "167384518", "thread_id": "631677"}) is True
-
-
-def test_chat_only_target_and_origin_collapse_to_one_delivery():
-    """Before the inherit, ``telegram:<chat>,origin`` resolved to TWO targets — the same chat in
-    the General lane and in the origin topic — so a job addressed twice posted its report twice,
-    once outside the topic. Both spellings now resolve to the same lane and dedupe to one send."""
+def test_a_chat_target_and_origin_are_two_places():
+    """Fork: naming both the chat and ``origin`` asks for both, the chat itself and the topic."""
     targets = sd._resolve_delivery_targets(_job("telegram:167384518,origin", TELEGRAM_ORIGIN))
     assert [(t["platform"], t["chat_id"], t["thread_id"]) for t in targets] == [
-        ("telegram", "167384518", "631677")]
+        ("telegram", "167384518", None), ("telegram", "167384518", "631677")]

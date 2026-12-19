@@ -49,8 +49,8 @@ from hermes_cli.config import (
 from hermes_cli.config_backend import ConfigBackendUnavailable
 from hermes_cli.fallback_config import get_fallback_chain, scoped_fallback_chain
 from hermes_time import now as _hermes_now, safe_strftime
-from agent.delegation_context import (
-    enter_non_dispatcher_owned_context, exit_non_dispatcher_owned_context)
+from cron.scheduler_refusals import clear_refusal_notice, notify_silent_refusals
+from cron.scheduler_run_scope import _CronRunScope  # per-run ContextVar scope (sibling split)
 from agent.memory_provider import ctx_bound
 from agent.session_activity import AwakeIdleMeter
 from agent.turn_failure_copy import is_max_iteration_handoff
@@ -534,6 +534,7 @@ from cron.executions import (
     recover_interrupted_executions, settle_unstarted_execution, terminalize_dead_owner)
 from cron.scheduler_liveness import (
     ExecutionProgressStamper, _inactivity_watchdog_loop, raise_inactivity_timeout)
+from cron.scheduler_delivery_receipts import run_delivery_receipt
 from cron.scheduler_bookkeeping import (
     _BoundedCronSessionDB, _classify_delivery_outcome, end_and_release_cron_session)
 from cron.fire_claim_loss import adopt_worker_fire_claim, record_discarded_result
@@ -2084,12 +2085,16 @@ def _normalize_newlines(text: str) -> str:
 
 
 def _run_doc_header(job: dict, title: str, job_id: str, prompt: str, *, prompt_stamp: str = "") -> str:
-    """Header of the persisted run document (title, ids, schedule, prompt)."""
+    """Header of the persisted run document (title, ids, schedule, recall scope, prompt).
+    The recall-scope line records the scope this run ran under, which is what ``context_from``
+    later checks (cron/scheduler_prompt.py), not the job's then-current configuration."""
+    from cron.scheduler_prompt import recall_scope_header_line
     return (
         f"# Cron Job: {title}\n\n"
         f"**Job ID:** {job_id}\n"
         f"**Run Time:** {_hermes_now().strftime('%Y-%m-%d %H:%M:%S')}\n"
-        f"**Schedule:** {job.get('schedule_display', 'N/A')}\n\n"
+        f"**Schedule:** {job.get('schedule_display', 'N/A')}\n"
+        f"{recall_scope_header_line(job)}\n"
         f"{prompt_stamp}{_PROMPT_HEADING}{prompt}{_PROMPT_SEPARATOR}"
     )
 
@@ -2187,89 +2192,6 @@ def _prepare_job_prompt(
     return None, prompt
 
 
-_CRON_DELIVERY_VARS = (
-    "HERMES_CRON_AUTO_DELIVER_PLATFORM",
-    "HERMES_CRON_AUTO_DELIVER_CHAT_ID",
-    "HERMES_CRON_AUTO_DELIVER_THREAD_ID")
-
-
-class _CronRunScope:
-    """Per-run ContextVar / tool-cwd scope for ``run_job`` (ContextVars, not os.environ, so
-    parallel jobs don't clobber each other). Construct before the try, ``enter()`` as its first
-    statement, ``exit()`` in the finally — every setter here has a matching reset there.
-
-    HERMES_SESSION_* are deliberately NOT seeded from job["origin"]: it is delivery metadata, not
-    a sender, and terminal/tts/skills/send_message tools would act as if the origin user were
-    driving the agent. Delivery reads job["origin"] / HERMES_CRON_AUTO_DELIVER_* directly.
-    """
-
-    def __init__(self, job: dict, job_id: str, execution_id: Optional[str]):
-        from gateway.session_context import set_session_vars, _VAR_MAP
-        from tools.terminal_tool import record_session_cwd
-
-        self._var_map = _VAR_MAP
-        # Resolve workdir BEFORE set_session_vars so it owns the _SESSION_CWD set/clear.
-        self.workdir = _resolve_job_workdir(job, job_id)
-        self._ctx_tokens = set_session_vars(
-            platform="",
-            chat_id="",
-            chat_name="",
-            # Cron can't receive completions after its turn; async delegation output could
-            # otherwise route to an unrelated chat via the ambient session key => inline delegation.
-            # We clear the HERMES_SESSION_* routing keys just below, so an async delegation's completion
-            # event carries session_key="" — _enrich_async_delegation_routing cannot resolve it and
-            # _inject_watch_notification drops it ("no routing metadata"). And by the time a child finishes,
-            # run_job has already shipped the job's final response via _deliver_result; there is no turn
-            # left to re-enter. (Worse, get_current_session_key() can fall back to the ambient os.environ
-            # HERMES_SESSION_KEY, which risks routing a cron subagent's output into an unrelated user chat.)
-            # Declaring the channel stateless routes delegate_task to its existing inline/synchronous path,
-            # so results return within the job's own turn. See declare_stateless_channel(). Upstream:
-            # #53027, #63142.
-            async_delivery=False,
-            cwd=self.workdir or "",
-        )
-        for name in _CRON_DELIVERY_VARS:
-            _VAR_MAP[name].set("")
-        # Workdir binds to the per-run task id (tool-layer cwd authority) instead of mutating
-        # global TERMINAL_CWD; _SESSION_CWD above remains the prompt/context-file authority.
-        self.task_id = f"cron:{job_id}:{execution_id or job.get('execution_id') or uuid.uuid4().hex}"
-        if self.workdir:
-            record_session_cwd(self.task_id, self.workdir)
-        self._cron_session_var = _VAR_MAP["HERMES_CRON_SESSION"]
-        self._cron_session_token = None
-        self._non_dispatcher_token = None
-        self._spend_token = None
-
-    def enter(self) -> None:
-        # Scope cron approval policy; exit() RESETS via token (pinning "" would suppress the legacy
-        # os.environ fallback used by standalone entrypoints/tests).
-        self._cron_session_token = self._cron_session_var.set("1")
-        # Mark NOT the kanban worker: a worker's cronjob(action="run") lands here with
-        # HERMES_KANBAN_TASK in env, and an unrelated job could close the worker's task. Must be a
-        # ContextVar, NOT an os.environ clear (env is shared with the worker heartbeat and
-        # concurrent jobs); copy_context() carries it into the agent thread.
-        self._non_dispatcher_token = enter_non_dispatcher_owned_context()
-        # Each run is its own MCP spend "chat" (its approval session key is "" for every job).
-        from tools.mcp.policy import bind_run
-        self._spend_token = bind_run(self.task_id)
-
-    def exit(self) -> None:
-        from gateway.session_context import clear_session_vars
-        from tools.terminal_tool import clear_session_cwd
-
-        clear_session_cwd(self.task_id)
-        clear_session_vars(self._ctx_tokens)  # also clears _SESSION_CWD
-        if self._cron_session_token is not None:
-            self._cron_session_var.reset(self._cron_session_token)
-        if self._non_dispatcher_token is not None:
-            exit_non_dispatcher_owned_context(self._non_dispatcher_token)
-        if self._spend_token is not None:
-            from tools.mcp.policy import unbind_run
-            unbind_run(self._spend_token)
-        for name in _CRON_DELIVERY_VARS:
-            self._var_map[name].set("")
-
-
 def _reload_dotenv_and_publish_delivery_target(job: dict) -> None:
     """Re-read .env for this run and publish the auto-deliver target into the session ContextVars."""
     # Reset the secret-source cache FIRST or a Bitwarden/BSM-backed secret is never re-resolved
@@ -2348,7 +2270,7 @@ def _resolve_cron_agent_setup(job: dict, job_id: str, job_name: str, jc) -> _Cro
 def _construct_cron_agent(AIAgent, job: dict, _cfg: dict, setup: _CronAgentSetup, *, workdir, session_id, session_db, persistence=None):
     runtime = setup.runtime
     pr = _cfg.get("provider_routing") or {}
-    return AIAgent(
+    agent = AIAgent(
         model=setup.model,
         api_key=runtime.get("api_key"),
         base_url=runtime.get("base_url"),
@@ -2380,6 +2302,10 @@ def _construct_cron_agent(AIAgent, job: dict, _cfg: dict, setup: _CronAgentSetup
         session_id=session_id,
         session_db=session_db, persistence=persistence,
     )
+    # A cron run has no inbound sender: its recall scope is the job's declaration (or none).
+    from agent.recall_scope import scope_from_patterns
+    agent._recall_scope = scope_from_patterns(job.get("recall_scope"), origin="cron")
+    return agent
 
 
 class _FireAudit:
@@ -2709,7 +2635,8 @@ def run_one_job(
             finally:
                 finish_execution(
                     execution_id, success=False, error=error,
-                    delivery_outcome=delivery_outcome)
+                    delivery_outcome=delivery_outcome,
+                    **run_delivery_receipt(job, delivery_error))
             return True
         if handed_off:
             from cron.scheduler_worker_failure import record_unknown_worker_outcome
@@ -2770,7 +2697,8 @@ def _record_fire_ownership_lost(
             job_id, False, _OWNERSHIP_LOST_INTERRUPTED, expected_fire_owner=fire_owner,
             **({"ladder_rung": True} if is_retry_run(job) else {}),
         )
-        finish_execution(execution_id, success=False, error=_OWNERSHIP_LOST_INTERRUPTED)
+        finish_execution(
+            execution_id, success=False, error=_OWNERSHIP_LOST_INTERRUPTED, **run_delivery_receipt(job))
     else:
         record_discarded_result(job, execution_id)
 
@@ -2966,6 +2894,8 @@ def _save_compose_deliver(
         logger.warning("Job '%s': skipping delivery after fire claim ownership loss", job["id"])
 
     if not d.should_deliver:
+        if d.success and not fence.lost():  # silent or empty: a tool refusal may be why — tell the owner
+            notify_silent_refusals(job, fence, adapters=adapters, loop=loop)
         return
     d.unresolved_origin = _origin_unresolved(job, for_failure=not d.success)
     execution_id = job.get('execution_id')
@@ -3320,7 +3250,8 @@ def _run_one_job_body(
             logger.error("Failed to record interrupted run for job %s: %s", job["id"], record_err)
         try:
             finish_execution(
-                execution_id, success=False, error=_err_text, delivery_outcome=delivery_outcome)
+                execution_id, success=False, error=_err_text, delivery_outcome=delivery_outcome,
+                **run_delivery_receipt(job, delivery_error))
         except Exception as record_err:
             logger.error("Failed to finish execution record for job %s: %s", job["id"], record_err)
         if not contained:
