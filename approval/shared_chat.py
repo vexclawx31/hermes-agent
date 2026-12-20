@@ -194,7 +194,8 @@ def pending_for(source: Any) -> list[tuple[str, str]]:
                 for entry in queue if entry.private is not None and entry.private.is_answer_from(source)]
 
 
-_OWN_WORDS = frozenset({"all", "session", "always"})  # what ``/approve`` takes for a chat's own requests
+# The exact arguments ``/approve`` takes for a chat's own requests.
+_OWN_APPROVALS = frozenset({(), ("all",), ("session",), ("always",), ("all", "session"), ("all", "always")})
 
 
 def _redirects(source: Any) -> bool:
@@ -204,22 +205,21 @@ def _redirects(source: Any) -> bool:
 
 def _is_ordinary(words: list[str], approve: bool) -> bool:
     """Whether this is an answer to a request of the chat itself, and nothing else. Where redirected requests are in
-    use, whatever could be a code, however mistyped, is not: the words ``/approve`` knows, or a refusal with a
-    reason of several words that does not start like a code."""
-    if not words or {w.lower() for w in words} <= _OWN_WORDS:
-        return approve or not words or words[0].lower() == "all"
+    use, whatever could be a code, however mistyped, is not: the exact forms ``/approve`` knows; ``/deny``, ``/deny
+    all``, or a refusal with a reason of several words that does not start like a code."""
+    if approve:
+        return tuple(w.lower() for w in words) in _OWN_APPROVALS
+    if not words or [w.lower() for w in words] == ["all"]:
+        return True
     first = words[0].strip("`'\".,!()")
-    return not approve and len(words) > 1 and not re.fullmatch(r"[0-9a-fA-F]{4}|[A-Z0-9]{3,6}|\w*\d\w*", first)
+    return len(words) > 1 and not re.fullmatch(r"[0-9a-fA-F]{4}|[A-Z0-9]{3,6}|\w*\d\w*", first)
 
 
 def not_for_another_prompt(event: Any) -> bool:
     """Whether this ``/approve`` or ``/deny`` says more than yes or no, so that no confirmation or update prompt that
-    happens to be open in the chat may take it."""
-    command = event.get_command()
-    if command not in ("approve", "deny") or not _redirects(event.source):
-        return False
-    words = event.get_command_args().split()
-    return bool(words) and not (command == "approve" and {w.lower() for w in words} <= _OWN_WORDS)
+    happens to be open in the chat may take it: those take the bare command only."""
+    return (event.get_command() in ("approve", "deny") and _redirects(event.source)
+            and bool(event.get_command_args().strip()))
 
 
 def answer(source: Any, words: list[str], approve: bool) -> Optional[str]:

@@ -363,6 +363,7 @@ def test_two_waiting_requests_are_told_apart(gateway):
 
 ATTEMPTS = ["/approve 4F2A", "/approve 4F2A please", "/approve 4F2G", "/approve 4F2", "/approve `4f2a`", "/approve 4F2A.",
             "/approve it", "/approve ABCX", "/approve ABC", "/approve ABCDX", "/approve all ABCX", "/approve always 4F2A",
+            "/approve always always", "/approve session all",
             "/deny 4F2A", "/deny 4F2A no thanks", "/deny 4F2G", "/deny ABCX", "/deny ABCDX no thanks", "/deny abc"]
 
 
@@ -404,6 +405,20 @@ def test_the_chats_own_answers_never_touch_a_redirected_request(gateway):
 
 
 @pytest.mark.parametrize("approvals", [{}, {"shared_chat_mode": "deny"}, {"shared_chat_mode": "ask"}])
+def test_without_redirects_open_prompts_take_answers_as_ever(gateway, approvals):
+    from approval import slash_confirm
+    gw = gateway(approvals, [ALICE_DM])
+    ran = []
+
+    async def confirmed(choice):
+        ran.append(choice)
+        return "done"
+    slash_confirm.register(f"k:{ALICE}", "c1", "/reload mcp", confirmed)
+    gw.say("/approve 1234", ALICE_DM)
+    assert ran == ["once"]
+
+
+@pytest.mark.parametrize("approvals", [{}, {"shared_chat_mode": "deny"}, {"shared_chat_mode": "ask"}])
 @pytest.mark.parametrize("text, approved", [("/approve 1234", True), ("/deny dead", False), ("/deny 2024", False)])
 def test_without_redirects_answers_are_read_as_ever(gateway, approvals, text, approved):
     gw = gateway({**approvals, "timeout": 30}, [ALICE_DM])
@@ -414,7 +429,8 @@ def test_without_redirects_answers_are_read_as_ever(gateway, approvals, text, ap
 
 
 @pytest.mark.parametrize("answer", ["/approve {code}", "/approve ABCX", "/approve ABC", "/approve ABCDX", "/approve please do",
-                                    "/deny {code}", "/deny ABCX", "/deny not that one"])
+                                    "/approve all", "/approve session", "/approve always", "/approve all always",
+                                    "/approve always always", "/deny all", "/deny {code}", "/deny ABCX", "/deny not that one"])
 def test_open_confirmation_and_update_prompts_take_only_a_plain_answer(gateway, answer):
     from approval import slash_confirm
     gw = gateway(REDIRECT, [ALICE_DM])
