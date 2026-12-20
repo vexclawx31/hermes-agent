@@ -26,10 +26,13 @@ logger = logging.getLogger("approval.gate")
 class _ApprovalEntry:
     """One pending dangerous-command approval inside a gateway session."""
     __slots__ = ("authority", "cancelled", "card_deny_only", "data", "event", "expired", "identity", "observers",
-                 "owner", "reason", "result", "settle", "text_deny_only")
+                 "owner", "private", "reason", "result", "settle", "text_deny_only")
 
-    def __init__(self, data: dict):
+    def __init__(self, data: dict, route=None):
         self.owner = None
+        # Set once, before the entry can be seen: a request that went to one person's private chat
+        # (approval.shared_chat). ``gate.resolve_gateway_approval`` then takes that person's answer only.
+        self.private = route.private if route is not None else None
         # Coalescing key: a digest of what will EXECUTE (set by the waiter), not just the possibly
         # redacted text in ``data``. Kept off ``data`` like ``authority``.
         self.identity = _identity_digest(data.get("command", ""))
@@ -48,6 +51,12 @@ class _ApprovalEntry:
         # Pin the exec-specific policy with the request, not a later config reload.
         if _ctx._get_approval_config().get("approvers_only") is True:
             self.authority["approvers_only"] = True
+        if self.private is not None:
+            self.data.update(allow_session=False, allow_permanent=False)
+            self.authority["private"] = self.private
+        elif route is not None and route.kind == "trusted":
+            # A channel several people read: the requester, a listed approver or an admin, never just anyone.
+            self.authority["approvers"] = [a for a in _approver_ids(self.authority.get("approvers")) if a != "*"]
         # Surface hook run once when the wait ends by ANY path (answer, timeout, interrupt, /approve from
         # another client): the tui_gateway withdraws its open server→client request through it.
         self.settle = None
@@ -62,6 +71,11 @@ class _ApprovalEntry:
         self.expired = False
 
 
+def _approver_ids(value) -> list:
+    from gateway.slash_access import _coerce_id_list
+    return list(_coerce_id_list(value))
+
+
 def _identity_digest(text) -> str:
     return hashlib.sha256(str(text).encode("utf-8", "surrogatepass")).hexdigest()
 
@@ -70,6 +84,8 @@ def _same_answerers(leader: dict, follower: dict) -> bool:
     """A follower adopts its leader's answer only when the same people may give it: the default
     (``approvers: ["*"]``, anyone admitted) or the same requester. Otherwise another requester's
     deny (or grant) would answer this wait without its own requester's say."""
+    if leader.get("private") != follower.get("private"):
+        return False
     if leader.get("approvers_only") != follower.get("approvers_only"):
         return False
     if "*" in (follower.get("approvers") or []) and "*" in (leader.get("approvers") or []):
@@ -166,7 +182,8 @@ def _await_coalesced_leader(session_key: str, leader, payload: dict):
         # The post hook fires for the fresh prompt's own lifecycle, not here.
         return None
     extra = {"cancelled": cancelled} if cancelled else {}
-    return _finish(payload, resolved, choice, getattr(leader, "reason", None), coalesced=True, **extra)
+    return {**_finish(payload, resolved, choice, getattr(leader, "reason", None), coalesced=True, **extra),
+            "shared_chat": leader.private is not None}
 
 
 def _await_gateway_decision(session_key: str, notify_cb, approval_data: dict, *, surface: str = "gateway",
@@ -199,16 +216,25 @@ def _await_gateway_decision(session_key: str, notify_cb, approval_data: dict, *,
     from approval.notify_lease import current
     owner = current(session_key)
     keys = list(approval_data.get("pattern_keys") or [])
-    entry = _ApprovalEntry(approval_data)
+    from approval import shared_chat
+    route = shared_chat.route()
+    if route.kind == "block":  # it may have changed since the gate looked; nothing was queued or sent
+        return {"resolved": False, "choice": None, "notify_failed": True, "shared_chat": True}
+    entry = _ApprovalEntry(approval_data, route)
     if identity is not None:
         # Two commands that render alike after redaction must not share one session/always answer.
         entry.identity = _identity_digest(identity)
     entry.owner = owner
     # Captured before the entry is published: a coalesced follower can find it while the pre-request
     # hooks still run, and must wait this same timeout rather than re-read a since-edited config.
-    timeout_s = entry.data["timeout_s"] = _ctx._get_approval_timeout()
+    timeout_s = entry.data["timeout_s"] = (
+        shared_chat.private_timeout_s() if entry.private is not None else _ctx._get_approval_timeout())
 
     def _enqueue() -> None:
+        if entry.private is not None:  # its short code must name one request only
+            taken = {shared_chat.code_of(e.data.get("request_id")) for q in _approval._gateway_queues.values() for e in q}
+            while shared_chat.code_of(entry.data["request_id"]) in taken:
+                entry.data["request_id"] = uuid.uuid4().hex
         register_prepared_approval(session_key, entry)
         _approval._gateway_queues.setdefault(session_key, []).append(entry)
 
@@ -289,7 +315,7 @@ def _await_gateway_decision(session_key: str, notify_cb, approval_data: dict, *,
             _drop_entry("notify_failed")
             _ctx._fire_approval_hook("post_approval_response", **payload, choice="notify_failed")
             human.outcome = "notify_failed"
-            return {"resolved": False, "choice": None, "notify_failed": True}
+            return {"resolved": False, "choice": None, "notify_failed": True, "shared_chat": entry.private is not None}
 
         state = _poll_event(entry.event, session_key, timeout_s=timeout_s,
                             interrupt_log="Approval wait interrupted — returning deny for session %s")
@@ -312,4 +338,4 @@ def _await_gateway_decision(session_key: str, notify_cb, approval_data: dict, *,
         logger.info(
             "Approval wait ended (state=%s, resolved=%s, choice=%s, request_id=%s, session=%s)",
             state, resolved, choice, entry.data.get("request_id"), session_key)
-        return _finish(payload, resolved, choice, entry.reason, **extra)
+        return {**_finish(payload, resolved, choice, entry.reason, **extra), "shared_chat": entry.private is not None}

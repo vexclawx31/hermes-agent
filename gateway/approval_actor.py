@@ -143,10 +143,16 @@ def answerable_request_ids(session_key: str, actor_id: Any, *, admin_ids: Any = 
     pending = list_gateway_approval_authority(session_key)
     if request_id:
         pending = [p for p in pending if p.get("request_id") == request_id]
-    elif not resolve_all:
-        pending = pending[:1]
+    else:  # a request sent to someone's private chat is never picked by position
+        pending = [p for p in pending if p.get("private") is None]
+        if not resolve_all:
+            pending = pending[:1]
     commands = approval_commands(choice)
     for entry in pending:
+        if entry.get("private") is not None:
+            if entry["private"].is_actor(actor_id):
+                continue
+            return [], str(entry.get("requester_name") or _NO_REQUESTER)
         refused = _refusal(entry, actor_id, admin_ids, extra, commands, admitted)
         if refused is not None:
             return [], refused

@@ -1628,6 +1628,13 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # that chat (the request shows the command or script, and anyone reading could answer it): the action
         # is blocked at once and the agent says it needs approval one-to-one. Never approves anything.
         "shared_chat_mode": "ask",
+        # Two ways out of deny, off by default (approval/shared_chat.py). Anything malformed or unknown blocks.
+        # shared_chat_redirect: private — Telegram/WhatsApp groups: ask the requester in their own one-to-one chat;
+        #   the group reads one neutral line. shared_chat_private_timeout: seconds to answer there (30-3600).
+        # shared_chat_trusted: {slack: [workspace id]} — ask in a channel Slack says is not shared outside it.
+        "shared_chat_redirect": "",
+        "shared_chat_private_timeout": 600,
+        "shared_chat_trusted": {},
         # Extra rules for the smart-approval guardian's SYSTEM prompt, e.g. "Always ESCALATE
         # commands touching /etc".
         "smart_policy": "",

@@ -709,7 +709,8 @@ class ElicitationHandler:
 
         # approvals.shared_chat_mode: deny — a server's question is a consent request too: not posted where others
         # read and could answer it, whichever way it would be asked.
-        if _ctx._is_shared_chat_approval_context():
+        # Its form has no private lane, so the opt-in routes of ``approval.shared_chat`` do not apply either.
+        if _ctx._in_restricted_shared_chat():
             return FormOutcome("decline")
         asker = current_form_asker()
         if asker is not None and not _ctx._no_user_can_answer():
