@@ -355,10 +355,7 @@ def get_pending_gateway_approval(session_key: str) -> dict | None:
     if not session_key:
         return None
     with _lock:
-        queue = _gateway_queues.get(session_key)
-        if not queue:
-            return None
-        return dict(queue[0].data)
+        return next((dict(entry.data) for entry in _gateway_queues.get(session_key) or [] if entry.private is None), None)
 
 
 def approve_session(session_key: str, pattern_key: str):

@@ -501,6 +501,7 @@ def test_attached_viewers_are_not_shown_it(gateway):
     thread, results = gw.turn(IN_GROUP, _guard(), owner=(authority, "s", 1))
     _until(lambda: gw.adapter.to(ALICE))
     assert gate._gateway_queues[f"k:{GROUP}"] and gate.list_gateway_approvals(f"k:{GROUP}") == []
+    assert gate.get_pending_gateway_approval(f"k:{GROUP}") is None
     gw.say(f"/deny {_code(_until(lambda: gw.adapter.to(ALICE))[0])}", ALICE_DM)
     _done(thread, results)
     assert shown == []
