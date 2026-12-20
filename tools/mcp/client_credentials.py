@@ -80,7 +80,7 @@ _OAUTH_ERROR_CODE = re.compile(r"^[a-z_]{1,64}$")
 _UNRESOLVED_PLACEHOLDER = re.compile(r"\$\{[^}]*\}")
 # JSON-RPC methods with no server-side effects: safe to replay once after a 401 + re-mint.
 _REPLAY_SAFE_METHODS = frozenset({
-    "initialize", "ping", "tools/list", "resources/list", "resources/templates/list", "resources/read",
+    "server/discover", "initialize", "ping", "tools/list", "resources/list", "resources/templates/list", "resources/read",
     "prompts/list", "prompts/get", "completion/complete", "logging/setLevel"})
 
 
@@ -541,9 +541,12 @@ def open_connection(server_name: str, url: str, config: dict, *, httpx_mod: Any 
                     token_transport: Any = None) -> ConnectionBinding:
     """Validate and bind one connect attempt; fails closed (``config_error``) when run binding
     cannot be honoured on this transport/SDK."""
+    from tools.mcp.events import events_enabled  # health: allow PLC0415 -- avoid connection<->events cycle
     cfg = parse_config(server_name, config)
     if config.get("transport") == "sse":
         raise ClientCredentialsError(server_name, "config_error", "requires the Streamable HTTP transport")
+    if events_enabled(config):  # its requests belong to no run, so they would go out without a token
+        raise ClientCredentialsError(server_name, "config_error", "events are not supported with this login")
     if not sdk_supports_run_binding():
         raise ClientCredentialsError(server_name, "config_error",
                                      "installed mcp SDK cannot carry run-bound tokens (needs mcp >= 2.0)")

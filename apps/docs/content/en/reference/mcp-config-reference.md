@@ -66,7 +66,7 @@ mcp_servers:
 | `idle_timeout_seconds` | number | stdio | Optional stdio server recycle after idle time (`0` disables). May also live under a `lifecycle:` mapping |
 | `max_lifetime_seconds` | number | stdio | Optional stdio server recycle after age (`0` disables). May also live under a `lifecycle:` mapping |
 | `tools` | mapping | both | Filtering and utility-tool policy |
-| `auth` | string | HTTP | Authentication method. `oauth` enables OAuth 2.1 with PKCE; `client_credentials` sends a run-bound app token (see [App tokens](#app-tokens-auth-client_credentials)) `client_credentials` sends a run-bound app token (see [App tokens](#app-tokens-auth-client_credentials)) |
+| `auth` | string | HTTP | Authentication method. `oauth` enables OAuth 2.1 with PKCE; `client_credentials` sends a run-bound app token (see [App tokens](#app-tokens-auth-client_credentials)) |
 | `sampling` | mapping | both | Server-initiated LLM request policy (see MCP guide) |
 | `elicitation` | mapping | both | Server-initiated user-input requests. `enabled` (default `true`) and `timeout` in seconds (default `300`). Form-mode requests route through the approval surface; URL-mode is declined (see MCP guide) |
 | `events` | bool | both | Experimental MCP events client with webhook delivery (default: `false`). Registers `list_event_types`, `subscribe_event` and `unsubscribe_event` for this server. Needs `platforms.webhook.extra.public_url` (HTTPS) and a running gateway. Hermes refreshes subscriptions only while it is connected to the server, so with `lazy: true` or `idle_timeout_seconds` a subscription can lapse until the next connection resubscribes it. See [MCP Events](../user-guide/features/mcp.md#mcp-events-experimental) |
@@ -487,7 +487,7 @@ mcp_servers:
   a 401 for a freshly minted token, ends the integration for that run (`auth_failed` with a
   stable `code`). The next run starts fresh.
 - Requires the Streamable HTTP transport and `mcp >= 2.0`, which passes the sending task's context
-  to each request. `transport: sse` and the automatic SSE fallback are refused.
+  to each request. `transport: sse` and the automatic SSE fallback are refused. So is `events: true`.
 - Errors carry fixed text and a stable `code`. They never include a token, the client secret or a
   response body.
 
@@ -516,57 +516,3 @@ const link = `hermes://mcp/install?name=example&config=${btoa(JSON.stringify(con
 ```
 
 Opening the link never installs anything by itself: the desktop app shows a confirmation dialog with the server name and the full pretty-printed config (with an extra caution for `command`-based servers, which run a local process), and the user must explicitly confirm. Existing server names are never overwritten — the user is asked to rename or cancel.
-
-## App tokens (`auth: client_credentials`)
-
-For a Streamable HTTP server that accepts an app access token minted by an OAuth 2.0
-`client_credentials` grant at a token endpoint other than the one its own metadata advertises
-(Linear's hosted MCP accepts app tokens from `https://api.linear.app/oauth/token`):
-
-```yaml
-mcp_servers:
-  linear_aligned:
-    url: https://mcp.linear.app/mcp
-    auth: client_credentials
-    client_credentials:
-      token_url: https://api.linear.app/oauth/token
-      client_id: ${LINEAR_CLIENT_ID}          # secrets stay in the profile's .env
-      client_secret: ${LINEAR_CLIENT_SECRET}
-      scope: read,write                       # exactly the app's approved scopes
-      verify:                                 # required
-        kind: linear_graphql
-        url: https://api.linear.app/graphql
-        actor_id: <app user id>
-        organization_id: <workspace id>
-        team_keys: [WEB2]                     # at least one required team
-```
-
-- **One token per agent run.** Each `run_conversation` turn is an admitted run. Before the run's
-  first request to the server a fresh token is minted and verified for that run (keyed by profile,
-  run identity, URL and app config). It is reused for that run's calls and reconnects, held only in
-  memory, and dropped when the run ends, including on error, interrupt or cancellation. Concurrent
-  runs and profiles never share a token. A call made outside an admitted run, or from a profile
-  other than the one owning the run and connection, fails closed (`no_run_binding`,
-  `profile_mismatch`). Each connect also mints a separate connection token. It is used only for
-  protocol upkeep (handshake, discovery, keepalive, session close) and never for a run's
-  requests.
-- **Fail-closed verification.** The token response must state the granted `scope` (an omitted
-  scope is `scope_unverified`). That scope must equal the configured one. `expires_in` must be a
-  finite positive number of at least 10 seconds. The verifier must confirm the actor, the
-  workspace and every required team in a bounded, paginated GraphQL query with no `errors`.
-  Otherwise the token is discarded before use. Missing pins are a `config_error` at startup.
-- **401 recovery.** Each tool call gets one recovery: the rejected token is never sent again,
-  one fresh token is minted, and only a request that is replay-safe (or a `readOnlyHint: true`
-  tool) is sent again. A write-capable tool is never replayed. It returns `outcome_uncertain`
-  with `readback_required`, so read the state back before any manual retry. A failed re-mint, or
-  a 401 for a freshly minted token, ends the integration for that run (`auth_failed` with a
-  stable `code`). The next run starts fresh.
-- Requires the Streamable HTTP transport and `mcp >= 2.0`, which passes the sending task's context
-  to each request. `transport: sse` and the automatic SSE fallback are refused.
-- Errors carry fixed text and a stable `code`. They never include a token, the client secret or a
-  response body.
-
-Rollout: add the block and secrets to the target profile, restart the gateway and check that the
-connect log shows `minted client_credentials token for connection`. To roll back, remove the
-`auth`/`client_credentials` keys (or `enabled: false` the server) and restart. Tokens are only in
-memory, so there is nothing on disk to clean up.

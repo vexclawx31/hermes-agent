@@ -68,6 +68,7 @@ class FakeLinear:
     ``call_plan``: per ``tools/call``, ``200`` / ``401`` / ``500`` (non-JSON error).
     ``reject``: tokens the MCP endpoint answers with 401 for every request."""
 
+    speaks = "old"  # or "new": only the 2026-07-28 protocol
     TOOLS = [{"name": "write_tool", "inputSchema": {"type": "object"}},
              {"name": "read_tool", "inputSchema": {"type": "object"}, "annotations": {"readOnlyHint": True}}]
 
@@ -132,15 +133,23 @@ class FakeLinear:
                       "serverInfo": {"name": "fake-linear", "version": "1"}}
         elif method == "tools/list":
             result = {"tools": self.TOOLS}
+        elif method == "server/discover" and self.speaks == "new":
+            result = {"supportedVersions": ["2026-07-28"], "capabilities": {"tools": {}},
+                      "serverInfo": {"name": "fake-linear", "version": "2"}}
         else:
             result = {}
+        if method == ("initialize" if self.speaks == "new" else "server/discover"):
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": message["id"],
+                                             "error": {"code": -32601, "message": "Method not found"}})
+        if self.speaks == "new":
+            result.update(resultType="complete", ttlMs=0, cacheScope="private")
         return httpx.Response(200, json={"jsonrpc": "2.0", "id": message["id"], "result": result})
 
     def calls(self, tool=None):
         return [(bearer, t) for m, bearer, t in self.mcp if m == "tools/call" and (tool is None or t == tool)]
 
     def maintenance_tokens(self):
-        return {bearer for m, bearer, _ in self.mcp if m in ("initialize", "tools/list") and bearer}
+        return {bearer for m, bearer, _ in self.mcp if m in ("server/discover", "initialize", "tools/list") and bearer}
 
 
 _ABSENT = object()
@@ -560,9 +569,11 @@ def test_connection_maintenance_401_recovers_once_and_replays_only_safe_requests
 
 # --------------------------------------------------------------------------- F4: real SDK + exported handler
 
-@pytest.fixture
-def live(monkeypatch, tmp_path):
-    """A real ``MCPServerTask`` (real SDK client + session) on the real MCP loop, wired to FakeLinear."""
+@pytest.fixture(params=[("legacy", "old"), ("auto", "old"), ("auto", "new")], ids=["legacy", "default", "default-new-server"])
+def live(request, monkeypatch, tmp_path):
+    """A real ``MCPServerTask`` (real SDK client + session) on the real MCP loop, wired to FakeLinear: the old handshake,
+    the default one that asks ``server/discover`` first, and a server that only speaks the new protocol. Every server has
+    an extra header, which must not turn a 401 into "the configured header was rejected"."""
     from tools.mcp import connection, handlers, manager, transport
     from tools.mcp import runtime as loop
     store = get_runtime_store()
@@ -571,7 +582,10 @@ def live(monkeypatch, tmp_path):
     (tmp_path / "home").mkdir()
     for var in ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "http_proxy", "all_proxy"):
         monkeypatch.delenv(var, raising=False)
+    protocol, speaks = request.param
     fake = FakeLinear()
+    fake.speaks = speaks
+    config = {**_server_config(), "protocol": protocol, "headers": {"X-Client": "hermes"}}
     monkeypatch.setattr(transport, "_make_mcp_body_cap_transport", lambda httpx_mod, *_a, **_k:
                         httpx_mod.MockTransport(fake))
     monkeypatch.setattr(transport, "_mcp_proxy_mounts", lambda *_a, **_k: None)
@@ -579,7 +593,7 @@ def live(monkeypatch, tmp_path):
     monkeypatch.setattr(connection, "open_connection", lambda name, url, config: real_open(
         name, url, config, token_transport=httpx.MockTransport(fake)))
     loop._ensure_mcp_loop()
-    server = loop._run_on_mcp_loop(lambda: manager._connect_server(NAME, _server_config()), timeout=15)
+    server = loop._run_on_mcp_loop(lambda: manager._connect_server(NAME, config), timeout=15)
     with store.lock:
         store.servers[NAME] = server
     store.tool_read_only_hints[NAME] = {"read_tool": True}
@@ -615,6 +629,44 @@ def test_sdk_handler_uses_a_fresh_run_token_per_run_and_never_the_connection_tok
     run_tokens = [b for b, _ in live.fake.calls()]
     assert len(connection_tokens) == 1 and len(set(run_tokens)) == 2
     assert not connection_tokens & set(run_tokens)
+
+
+def test_sdk_no_request_ever_goes_out_without_a_token(live):
+    live.call("read_tool")
+    assert live.fake.mcp and all(bearer for _, bearer, _ in live.fake.mcp)
+    assert live.server._sends_header_credentials is False  # a 401 is about the token, not about X-Client
+
+
+@pytest.fixture
+def given_back(monkeypatch):
+    """Every call books one charge; what comes back is collected here."""
+    from tools.mcp import handlers
+    returned = []
+
+    class Charge:
+        def refund(self):
+            returned.append(1)
+    monkeypatch.setattr(handlers, "_trust_gate_check", lambda _s, _t, booked, _a: booked.append(Charge()))
+    return returned
+
+
+@pytest.mark.parametrize("status", [401, 500])
+def test_sdk_a_write_that_may_have_run_stays_charged(live, given_back, status):
+    live.fake.call_plan.extend([status])
+    live.call("write_tool")
+    assert given_back == []
+
+
+def test_sdk_a_rejected_read_is_given_back(live, given_back):
+    live.fake.call_plan.extend([401, 401])
+    assert live.call("read_tool")["auth_failed"] is True
+    assert given_back == [1]
+
+
+def test_events_are_refused_with_this_login():
+    with pytest.raises(cc.ClientCredentialsError, match="events are not supported") as info:
+        cc.open_connection(NAME, MCP_URL, {**_server_config(), "events": True}, httpx_mod=httpx)
+    assert info.value.code == "config_error"
 
 
 def test_sdk_handler_outside_a_run_fails_closed_before_any_request(live):

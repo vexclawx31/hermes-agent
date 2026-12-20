@@ -848,7 +848,9 @@ class MCPServerTask:
         self, exc: Exception, root: BaseException, failure_class: str, budget: _RetryBudget
     ) -> bool:
         if failure_class == "permanent":
-            if _errors._is_auth_error(root):
+            if isinstance(root, ClientCredentialsError):
+                detail = "authentication, parking until the client_credentials settings change"
+            elif _errors._is_auth_error(root):
                 detail = (
                     f"authentication, parking until credentials change; re-authenticate with "
                     f"`hermes mcp login {self.name}`"
@@ -1302,7 +1304,8 @@ class MCPServerTask:
             raise _sdk_unavailable_error(self.name)
         inputs, configured_header_names = _connect_inputs(self.name, config)
         self._resolved_identity = _registration._identity_digest(inputs)
-        self._sends_header_credentials = bool(configured_header_names)
+        # A client_credentials server authenticates with its minted token: a 401 says nothing about its extra headers.
+        self._sends_header_credentials = bool(configured_header_names) and self._auth_type != "client_credentials"
         url, headers = inputs
         logger.debug("MCP server '%s': connecting to %s", self.name, url)
         self._http_rejection = {}

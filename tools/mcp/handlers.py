@@ -845,7 +845,8 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *,
                         server, server_name, tool_name, args, _on_progress if report is not None else None,
                         meta=meta)
                 except Exception as exc:
-                    if _never_reached_server(exc) or 401 in statuses.values():
+                    uncertain = cc_op is not None and not read_only  # reported as "may have run": stays charged
+                    if _never_reached_server(exc) or (401 in statuses.values() and not uncertain):
                         reached_server = prev_reached
                     raise
             if getattr(server, "_mark_session_proven", None) is not None:
