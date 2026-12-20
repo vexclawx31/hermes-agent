@@ -57,6 +57,7 @@ import {
   inboundReadReceiptKeys,
   inferMediaType,
   mediaPayloadForFile,
+  messageForRetry,
   normalizeWhatsAppId,
   parseWaVersionOverride,
   pollCreationMessageFromPayload,
@@ -220,10 +221,14 @@ function sendWithTimeout(chatId, payload, options = {}, timeoutMs = SEND_TIMEOUT
       timeoutMs,
     );
   });
-  return enqueueSend(() =>
-    Promise.race([sock.sendMessage(chatId, payload, options), timeoutPromise])
-      .finally(() => clearTimeout(timer))
-  );
+  return enqueueSend(() => {
+    // Kept for a resend (getMessage), whatever kind it is and also when it goes out after the timeout.
+    const sending = sock.sendMessage(chatId, payload, options).then((sent) => {
+      messageStore.remember(sent);
+      return sent;
+    });
+    return Promise.race([sending, timeoutPromise]).finally(() => clearTimeout(timer));
+  });
 }
 
 function formatOutgoingMessage(message) {
@@ -519,12 +524,11 @@ async function startSocket() {
     markOnlineOnConnect: false,
     // Successes are counted where libsignal decrypts, not from upserts (Baileys also upserts local notices).
     makeSignalRepository: (...args) => decryptHealth.wrapRepository(DEFAULT_CONNECTION_CONFIG.makeSignalRepository(...args)),
-    // Required for Baileys 7.x: without this, incoming messages that need
-    // E2EE session re-establishment are silently dropped (msg.message === null)
+    // Baileys asks for this when a recipient's device could not decrypt what we sent (a stale session).
     getMessage: async (key) => {
-      // We don't maintain a message store, so return a placeholder.
-      // This is enough for Baileys to complete the retry handshake.
-      return { conversation: '' };
+      const message = messageForRetry(messageStore, key, lidToPhone);
+      if (!message) logger.warn({ msgId: key?.id }, 'a resend was asked for, but the message is not here: nothing sent');
+      return message;
     },
   });
 
@@ -1129,7 +1133,6 @@ app.post('/send', async (req, res) => {
       });
       const sent = await sendWithTimeout(chatId, payload, options);
       trackSentMessageId(sent);
-      messageStore.remember(sent);
       if (sent?.key?.id) messageIds.push(sent.key.id);
       if (chunks.length > 1 && i < chunks.length - 1) {
         await sleep(CHUNK_DELAY_MS);
@@ -1280,7 +1283,6 @@ app.post('/send-media', async (req, res) => {
 
     const sent = await sendWithTimeout(chatId, msgPayload);
     trackSentMessageId(sent);
-    messageStore.remember(sent);
     res.json({ success: true, messageId: sent?.key?.id });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -1326,7 +1328,6 @@ app.post('/send-location', async (req, res) => {
     const payload = buildLocationPayload({ latitude, longitude, name, address });
     const sent = await sendWithTimeout(chatId, payload);
     trackSentMessageId(sent);
-    messageStore.remember(sent);
     res.json({ success: true, messageId: sent?.key?.id });
   } catch (err) {
     res.status(400).json({ error: err.message });

@@ -87,6 +87,26 @@ export function createBoundedMessageStore(limit = 512) {
 }
 
 /**
+ * What Baileys sends again when WhatsApp or a recipient's device could not use a message (its `getMessage`).
+ *
+ * Only our own message, and only back to the chat it was sent to: the key comes from the retry receipt, so an id
+ * alone must not move text into another chat. A one-to-one chat can be named by phone number or LID; `lidToPhone`
+ * is the pairing's own mapping. Undefined means "not here" and nothing is sent again. An empty placeholder would
+ * replace the real message with an empty one, and it would count as delivered.
+ */
+export function messageForRetry(store, key, lidToPhone = {}) {
+  const kept = store.get(key?.id);
+  if (!kept?.key?.fromMe || !kept.message) return undefined;
+  const chat = (jid) => {
+    const id = normalizeWhatsAppId(jid);
+    const phone = id.endsWith('@lid') ? lidToPhone[id.slice(0, -'@lid'.length)] : undefined;
+    return phone ? `${phone}@s.whatsapp.net` : id;
+  };
+  const wanted = chat(key.remoteJid);
+  return wanted && wanted === chat(kept.key.remoteJid) ? kept.message : undefined;
+}
+
+/**
  * Bounded cache of the already-downloaded media (and plain text) for
  * recently seen inbound messages, keyed by "chatId:messageId".
  *
