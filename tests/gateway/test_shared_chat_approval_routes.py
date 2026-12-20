@@ -299,13 +299,14 @@ def test_an_admin_is_not_the_requester(gateway):
     thread, results = gw.turn(IN_GROUP, _guard())
     code = _code(_until(lambda: gw.adapter.to(ALICE))[0])
     request_id = gate._gateway_queues[f"k:{GROUP}"][0].data["request_id"]
-    gate.restrict_gateway_approval_card_to_deny(f"k:{GROUP}", request_id, restricted=False)
-    for choice in ("once", "deny"):
-        assert gate.resolve_gateway_approval_card(f"k:{GROUP}", choice, request_id, actor_id=BOB,
-                                                  extra={"allow_admin_from": [BOB]}) == 0
     from gateway.approval_actor import approval_refusal
-    assert approval_refusal(f"k:{GROUP}", BOB, request_id=request_id, extra={"group_allow_admin_from": [BOB]})
-    assert approval_refusal(f"k:{GROUP}", ALICE, request_id=request_id) is None
+    for who, where in ((BOB, ALICE), (ALICE, GROUP), (ALICE, None), (ALICE, "7777")):  # a card moved or forged, too
+        for choice in ("once", "deny"):
+            assert gate.resolve_gateway_approval_card(f"k:{GROUP}", choice, request_id, actor_id=who, private_chat=where,
+                                                      extra={"allow_admin_from": [BOB]}) == 0
+        assert approval_refusal(f"k:{GROUP}", who, request_id=request_id, private_chat=where,
+                                extra={"group_allow_admin_from": [BOB]})
+    assert approval_refusal(f"k:{GROUP}", ALICE, request_id=request_id, private_chat=ALICE) is None
     gw.say(f"/deny {code}", ALICE_DM)
     _done(thread, results)
 
@@ -329,6 +330,21 @@ def test_the_lowest_level_passes_over_it(gateway, call, choice):
     _done(thread, results)
 
 
+@pytest.mark.parametrize("mark", ["card", "text"])
+def test_a_step_not_shown_whole_can_only_be_refused(gateway, mark):
+    gw = gateway(REDIRECT, [ALICE_DM])
+    thread, results = gw.turn(IN_GROUP, _guard())
+    code = _code(_until(lambda: gw.adapter.to(ALICE))[0])
+    _until(lambda: gw.adapter.to(GROUP))
+    request_id = gate._gateway_queues[f"k:{GROUP}"][0].data["request_id"]
+    restrict = {"card": gate.restrict_gateway_approval_card_to_deny, "text": gate.restrict_gateway_approval_text_to_deny}[mark]
+    restrict(f"k:{GROUP}", request_id)
+    assert "can only be refused" in gw.say(f"/approve {code}", ALICE_DM) and not results
+    assert gate.resolve_gateway_approval_card(f"k:{GROUP}", "once", request_id, actor_id=ALICE, private_chat=ALICE) == 0
+    gw.say(f"/deny {code}", ALICE_DM)
+    assert _done(thread, results)["approved"] is False
+
+
 def test_two_waiting_requests_are_told_apart(gateway):
     gw = gateway(REDIRECT, [ALICE_DM])
     one = gw.turn(IN_GROUP, _guard())
@@ -346,7 +362,8 @@ def test_two_waiting_requests_are_told_apart(gateway):
 
 
 ATTEMPTS = ["/approve 4F2A", "/approve 4F2A please", "/approve 4F2G", "/approve 4F2", "/approve `4f2a`", "/approve 4F2A.",
-            "/approve it", "/deny 4F2A", "/deny 4F2A no thanks", "/deny 4F2G"]
+            "/approve it", "/approve ABCX", "/approve ABC", "/approve ABCDX", "/approve all ABCX", "/approve always 4F2A",
+            "/deny 4F2A", "/deny 4F2A no thanks", "/deny 4F2G", "/deny ABCX", "/deny ABCDX no thanks", "/deny abc"]
 
 
 @pytest.mark.parametrize("attempt", ATTEMPTS)
@@ -396,7 +413,9 @@ def test_without_redirects_answers_are_read_as_ever(gateway, approvals, text, ap
     assert _done(*own)["approved"] is approved
 
 
-def test_an_open_confirmation_or_update_prompt_does_not_take_the_code(gateway):
+@pytest.mark.parametrize("answer", ["/approve {code}", "/approve ABCX", "/approve ABC", "/approve ABCDX", "/approve please do",
+                                    "/deny {code}", "/deny ABCX", "/deny not that one"])
+def test_open_confirmation_and_update_prompts_take_only_a_plain_answer(gateway, answer):
     from approval import slash_confirm
     gw = gateway(REDIRECT, [ALICE_DM])
     ran = []
@@ -404,15 +423,22 @@ def test_an_open_confirmation_or_update_prompt_does_not_take_the_code(gateway):
     async def confirmed(choice):
         ran.append(choice)
         return "done"
-    slash_confirm.register(f"k:{ALICE}", "c1", "/reload mcp", confirmed)
     state = SimpleNamespace(persistent=SimpleNamespace(update_prompt_pending=True, approvals=None))
     gw.runner._peek_session_state = lambda key: state if key == f"k:{ALICE}" else None
     gw.runner._hm_write_update_response = lambda text: ran.append(text)
     thread, results = gw.turn(IN_GROUP, _guard())
     code = _code(_until(lambda: gw.adapter.to(ALICE))[0])
-    gw.say(f"/approve {code}", ALICE_DM)
-    assert _done(thread, results)["approved"] is True and ran == []
+    for update_open in (True, False):  # each prompt on its own: the update prompt is asked first
+        state.persistent.update_prompt_pending = update_open
+        slash_confirm.register(f"k:{ALICE}", "c1", "/reload mcp", confirmed)
+        if "{code}" not in answer or update_open:
+            gw.say(answer.format(code=code), ALICE_DM)
+        assert ran == [] and slash_confirm.get_pending(f"k:{ALICE}")
+    gw.say("/approve", ALICE_DM)  # a plain yes still belongs to the open confirmation
+    assert ran == ["once"]
     slash_confirm.clear(f"k:{ALICE}")
+    gw.say(f"/deny {code}", ALICE_DM)
+    _done(thread, results)
 
 
 def test_another_chat_goes_on_while_a_group_waits(gateway):
@@ -708,8 +734,12 @@ def test_whatsapp_joins_phone_and_lid_only_through_the_bridges_mapping(gateway, 
 
 # ── Telegram: the real button card, tapped ──────────────────────────────────────────────────
 
-@pytest.mark.parametrize("tapper, choice, approved", [(ALICE, "once", True), (ALICE, "deny", False), (BOB, "once", None)])
-def test_the_telegram_card_in_the_private_chat(gateway, monkeypatch, tapper, choice, approved):
+@pytest.mark.parametrize("tapper, chat, kind, choice, approved", [
+    (ALICE, ALICE, "private", "once", True), (ALICE, ALICE, "private", "deny", False), (BOB, ALICE, "private", "once", None),
+    (ALICE, GROUP, "supergroup", "once", None), (ALICE, ALICE, "supergroup", "once", None), (ALICE, "7777", "private", "deny", None),
+    (ALICE, None, None, "once", None),
+])
+def test_the_telegram_card_in_the_private_chat(gateway, monkeypatch, tapper, chat, kind, choice, approved):
     from unittest.mock import AsyncMock, MagicMock
     monkeypatch.setenv("TELEGRAM_ALLOWED_USERS", "*")
     from tests.gateway.test_telegram_approval_buttons import _make_adapter
@@ -726,20 +756,22 @@ def test_the_telegram_card_in_the_private_chat(gateway, monkeypatch, tapper, cho
     assert str(posted[0]["chat_id"]) == ALICE and SECRET in posted[0]["text"] and "10 minutes" in posted[0]["text"]
     assert all(SECRET not in p["text"] for p in posted if str(p["chat_id"]) == GROUP)
     (card_id,) = card._approval_state
-    query = AsyncMock()
-    query.data, query.from_user = f"ea:{choice}:{card_id}", MagicMock(id=int(tapper), first_name="x")
-    query.message = MagicMock(chat_id=int(ALICE), message_thread_id=None, text="card")
-    asyncio.run_coroutine_threadsafe(card._handle_exec_approval_callback(
-        query, query.data, {"chat_id": ALICE, "chat_type": "private", "thread_id": None, "user_name": "x"}),
-        gw.loop).result(10)
+
+    def tap(who, where, chat_type, what):
+        query = AsyncMock()
+        query.data, query.from_user = f"ea:{what}:{card_id}", MagicMock(id=int(who), first_name="x")
+        query.message = MagicMock(chat_id=where, message_thread_id=None, text="card")
+        asyncio.run_coroutine_threadsafe(card._handle_exec_approval_callback(
+            query, query.data, {"chat_id": where, "chat_type": chat_type, "thread_id": None, "user_name": "x"}),
+            gw.loop).result(10)
+        return query
+    query = tap(tapper, chat, kind, choice)
     if approved is None:
         assert not results and gate._gateway_queues
         query.answer.assert_awaited()  # told so, and the card still works for the requester
         assert card_id in card._approval_state
-        (entry,) = gate._gateway_queues[f"k:{GROUP}"]
-        assert gate.resolve_gateway_approval(f"k:{GROUP}", "deny", request_id=entry.data["request_id"],
-                                             private_actor=ALICE) == 1
-        _done(thread, results)
+        tap(ALICE, ALICE, "private", "once")
+        assert _done(thread, results)["approved"] is True
         return
     assert _done(thread, results)["approved"] is approved
 

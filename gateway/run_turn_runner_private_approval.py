@@ -15,7 +15,7 @@ logger = logging.getLogger(__name__)
 
 def send_private_request(runner: Any, private: shared_chat.PrivateRequest, approval_data: dict, *,
                          background: bool = False) -> None:
-    from approval.gate import private_request
+    from approval.gate import private_request, restrict_gateway_approval_card_to_deny
     from gateway.run import _approval_send_outcome, _interim_metadata, _redact_approval_command
     from gateway.platforms.base_exec_approval import ea_default_reason_text, send_cannot_prove_whole
     from gateway.run_turn_runner import _renders_exec_approval_buttons
@@ -40,6 +40,8 @@ def send_private_request(runner: Any, private: shared_chat.PrivateRequest, appro
             text = shared_chat.private_text(command, description, request_id, getattr(adapter, "typed_command_prefix", "/"))
             if send_cannot_prove_whole(adapter, private.chat_id, text):
                 raise RuntimeError("the private approval request does not fit and would be cut")
+            # The message shows the whole command, and its code is known only from it.
+            restrict_gateway_approval_card_to_deny(ctx.session_key or "", request_id, restricted=False)
             coro = adapter.send(private.chat_id, text, metadata=metadata)
         future = runner._schedule(coro, "private approval request scheduling error")
     # Typing in the group would go on for as long as the person thinks. A background child's parent turn is over:

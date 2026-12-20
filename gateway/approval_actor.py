@@ -131,7 +131,7 @@ def runner_answer_policy(source: Any):
 def answerable_request_ids(session_key: str, actor_id: Any, *, admin_ids: Any = (),
                            request_id: Optional[str] = None, resolve_all: bool = False,
                            extra: Any = None, choice: Optional[str] = None,
-                           admitted: bool = True) -> tuple[list[str], Optional[str]]:
+                           admitted: bool = True, private_chat: Any = None) -> tuple[list[str], Optional[str]]:
     """The pending approvals ``resolve_gateway_approval`` would select (the one matching
     *request_id*, every one with *resolve_all*, else the oldest) and whether *actor_id* may
     answer them: ``(request_ids, None)``, or ``([], requester_name)`` for the first selected one
@@ -150,7 +150,7 @@ def answerable_request_ids(session_key: str, actor_id: Any, *, admin_ids: Any = 
     commands = approval_commands(choice)
     for entry in pending:
         if entry.get("private") is not None:
-            if entry["private"].is_actor(actor_id):
+            if entry["private"].is_actor(actor_id) and entry["private"].is_chat(private_chat):
                 continue
             return [], str(entry.get("requester_name") or _NO_REQUESTER)
         refused = _refusal(entry, actor_id, admin_ids, extra, commands, admitted)
@@ -161,14 +161,17 @@ def answerable_request_ids(session_key: str, actor_id: Any, *, admin_ids: Any = 
 
 def approval_refusal(session_key: str, actor_id: Any, *, admin_ids: Any = (),
                      request_id: Optional[str] = None, extra: Any = None,
-                     choice: Optional[str] = None, admitted: bool = True) -> Optional[str]:
+                     choice: Optional[str] = None, admitted: bool = True,
+                     private_chat: Any = None) -> Optional[str]:
     """``None`` when *actor_id* may answer the approval a click resolves (the one matching
     *request_id*, else the oldest); otherwise the requester's display name for an "only X can
     answer this" reply. Nothing pending is never refused: the resolver then reports "nothing
     pending" exactly as before. Adapters pass their platform ``extra`` block instead of *admin_ids*,
-    and the clicked *choice* so the slash floor checks that answer's own command."""
+    and the clicked *choice* so the slash floor checks that answer's own command. *private_chat* is the
+    one-to-one chat the click came from, if it was one: a redirected request is answered only where it was sent."""
     return answerable_request_ids(session_key, actor_id, admin_ids=admin_ids,
-                                  request_id=request_id, extra=extra, choice=choice, admitted=admitted)[1]
+                                  request_id=request_id, extra=extra, choice=choice, admitted=admitted,
+                                  private_chat=private_chat)[1]
 
 
 def approval_is_list_only(session_key: str, request_id: Optional[str]) -> bool:

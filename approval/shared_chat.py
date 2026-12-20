@@ -53,9 +53,12 @@ class PrivateRequest:
     def is_actor(self, actor_id: Any) -> bool:
         return bool(self.principals & _principals(self.platform, actor_id))
 
+    def is_chat(self, chat_id: Any) -> bool:
+        return chat_id is not None and str(chat_id) == self.chat_id
+
     def is_answer_from(self, source: Any) -> bool:
         """Whether a typed answer arrived from that person in that chat."""
-        return (_platform_of(source) == self.platform and str(getattr(source, "chat_id", "") or "") == self.chat_id
+        return (_platform_of(source) == self.platform and self.is_chat(getattr(source, "chat_id", None))
                 and str(getattr(source, "chat_type", "") or "").lower() == "dm"
                 and self.is_actor(getattr(source, "user_id", None)))
 
@@ -199,18 +202,24 @@ def _redirects(source: Any) -> bool:
     return (_settings().get("shared_chat_redirect") == "private" and _platform_of(source) in _REDIRECT_PLATFORMS)
 
 
-def _looks_like_a_code(word: str) -> bool:
-    """A code, or an attempt at one: four hex characters, or something short with a digit in it."""
-    word = word.strip("`'\".,!()")
-    return bool(re.fullmatch(r"[0-9a-fA-F]{4}", word) or (len(word) <= 6 and any(c.isdigit() for c in word)))
+def _is_ordinary(words: list[str], approve: bool) -> bool:
+    """Whether this is an answer to a request of the chat itself, and nothing else. Where redirected requests are in
+    use, whatever could be a code, however mistyped, is not: the words ``/approve`` knows, or a refusal with a
+    reason of several words that does not start like a code."""
+    if not words or {w.lower() for w in words} <= _OWN_WORDS:
+        return approve or not words or words[0].lower() == "all"
+    first = words[0].strip("`'\".,!()")
+    return not approve and len(words) > 1 and not re.fullmatch(r"[0-9a-fA-F]{4}|[A-Z0-9]{3,6}|\w*\d\w*", first)
 
 
-def names_a_code(event: Any) -> bool:
-    """Whether this is ``/approve`` or ``/deny`` with a code: then no other open prompt of the chat may take it."""
-    if event.get_command() not in ("approve", "deny") or not _redirects(event.source):
+def not_for_another_prompt(event: Any) -> bool:
+    """Whether this ``/approve`` or ``/deny`` says more than yes or no, so that no confirmation or update prompt that
+    happens to be open in the chat may take it."""
+    command = event.get_command()
+    if command not in ("approve", "deny") or not _redirects(event.source):
         return False
     words = event.get_command_args().split()
-    return bool(words) and _looks_like_a_code(words[0])
+    return bool(words) and not (command == "approve" and {w.lower() for w in words} <= _OWN_WORDS)
 
 
 def answer(source: Any, words: list[str], approve: bool) -> Optional[str]:
@@ -228,15 +237,16 @@ def answer(source: Any, words: list[str], approve: bool) -> Optional[str]:
         count = gate.resolve_gateway_approval(session_key, "once" if approve else "deny", request_id=request_id,
                                               private_actor=getattr(source, "user_id", None))
         if not count:
+            if request_id in [pending for _, pending in pending_for(source)]:
+                return f"The request could not be shown in full, so it can only be refused: `/deny {word}`. Nothing was changed."
             return EXPIRED_LINE
         logger.info("redirected approval answered: %s (request_id=%s)", verb, request_id)
         return ("✅ Approved, this one time. I'll carry on in the group." if approve
                 else "🚫 Refused. The step was not run.")
     own = gate.has_blocking_approval(_session_key_for(source))
-    if words and _looks_like_a_code(words[0]):
-        return f"No request with that code is waiting here. Nothing was changed. Use `/{verb}` with the code from the message."
-    if approve and own and not {w.lower() for w in words} <= _OWN_WORDS:
-        return "I don't understand that answer. Nothing was changed."
+    if not _is_ordinary(words, approve):
+        hint = "" if approve or not own else " To refuse the request of this chat: `/deny`, or `/deny` and a reason of a few words."
+        return f"No request with that code is waiting here. Nothing was changed. Use `/{verb}` with the code from the message.{hint}"
     if waiting and (not own or not words):  # a bare answer could mean either
         return f"Please use the code from the message, like `/{verb} 4F2A`. Nothing was changed."
     return None

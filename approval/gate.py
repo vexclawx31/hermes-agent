@@ -176,9 +176,10 @@ def resolve_gateway_approval(session_key: str, choice: str,
             entry = _entry_for_request(session_key, request_id)
             if entry is None:
                 return 0
-            if entry.private is not None and (choice not in ("once", "deny")
-                                              or not entry.private.is_actor(private_actor)):
-                return 0
+            if entry.private is not None and (
+                    choice not in ("once", "deny") or not entry.private.is_actor(private_actor)
+                    or (choice == "once" and (entry.card_deny_only or entry.text_deny_only))):
+                return 0  # also: nobody approves a command that was not shown to them whole
             queue.remove(entry)
             targets = [entry]
         else:
@@ -241,7 +242,7 @@ def approve_gateway_text_requests(session_key: str, choice: str, request_ids: li
 
 def resolve_gateway_approval_card(session_key: str, choice: str, request_id: Optional[str], *,
                                   actor_id: Any = None, admin_ids: Any = (), extra: Any = None,
-                                  admitted: bool = True) -> int:
+                                  admitted: bool = True, private_chat: Any = None) -> int:
     """Resolve the approval a native button card was rendered for.
 
     Only the card's own request can resolve: a card whose request already settled (timed out, answered
@@ -262,6 +263,8 @@ def resolve_gateway_approval_card(session_key: str, choice: str, request_id: Opt
         if target is not None and choice != "deny" and target.card_deny_only:
             return 0
         if target is not None and target.private is not None:
+            if not target.private.is_chat(private_chat):
+                return 0
             return resolve_gateway_approval(session_key, choice, request_id=request_id, private_actor=actor_id)
         if target is not None and actor_id is not None:
             from gateway.approval_actor import may_answer
