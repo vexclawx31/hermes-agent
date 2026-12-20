@@ -44,10 +44,26 @@ for (const [kept, asked, lids, id] of [
 }
 assert.equal(messageForRetry(createBoundedMessageStore(), undefined), undefined);
 
+// The two stores side by side, as in bridge.js: a message from the owner's phone, and an incoming one that reuses our id.
+{
+  const sentStore = createBoundedMessageStore();
+  const messageStore = createBoundedMessageStore();
+  const received = (msg) => messageStore.remember(msg);
+  sentStore.remember(sentTo(PHONE));
+  messageStore.remember(sentTo(PHONE));
+  received({ key: { id: 'PHONE1', remoteJid: PHONE, fromMe: true }, message: { conversation: 'typed on the phone' } });
+  received({ key: { id: 'A1', remoteJid: PHONE, fromMe: false }, message: { conversation: 'somebody else' } });
+  assert.equal(messageForRetry(sentStore, { id: 'PHONE1', remoteJid: PHONE, fromMe: true }, LIDS), undefined);
+  assert.equal(messageForRetry(sentStore, { id: 'A1', remoteJid: PHONE, fromMe: true }, LIDS), text);
+}
+
 // bridge.js cannot be imported (it starts a server), so its two lines are checked in the source.
 const source = readFileSync(new URL('./bridge.js', import.meta.url), 'utf8');
-assert.match(source, /getMessage: async \(key\) => \{\s+const message = messageForRetry\(messageStore, key, lidToPhone\);/);
-assert.match(source, /sock\.sendMessage\(chatId, payload, options\)\.then\(\(sent\) => \{\s+messageStore\.remember\(sent\);/);
+assert.match(source, /getMessage: async \(key\) => \{\s+const message = messageForRetry\(sentStore, key, lidToPhone\);/);
+assert.match(source, /sock\.sendMessage\(chatId, payload, options\)\.then\(\(sent\) => \{\s+sentStore\.remember\(sent\);/);
+// What other people wrote, or the owner on another device (also "fromMe"), is never in that store.
+assert.equal(source.match(/sentStore\.remember\(/g).length, 1, 'only sendWithTimeout fills the store for resends');
+assert.equal(source.match(/messageStore\.remember\(msg\);/g).length, 1, 'received messages go to the other store');
 assert.equal(source.match(/sock\.sendMessage\(chatId/g).length, 1, 'every send goes through sendWithTimeout');
 
 // The real socket: a retry receipt from the recipient's device. Baileys handles them one by one, and here nobody answers

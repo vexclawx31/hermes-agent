@@ -224,6 +224,7 @@ function sendWithTimeout(chatId, payload, options = {}, timeoutMs = SEND_TIMEOUT
   return enqueueSend(() => {
     // Kept for a resend (getMessage), whatever kind it is and also when it goes out after the timeout.
     const sending = sock.sendMessage(chatId, payload, options).then((sent) => {
+      sentStore.remember(sent);
       messageStore.remember(sent);
       return sent;
     });
@@ -329,6 +330,9 @@ const MAX_QUEUE_SIZE = 100;
 const recentlySentIds = createOutboundIdTracker(512);
 const recentlyProcessedPollUpdates = createOutboundIdTracker(512);
 const messageStore = createBoundedMessageStore(512);
+// Only what this bridge itself sent (sendWithTimeout), for a resend. messageStore also holds messages of other people and
+// of the owner's other devices.
+const sentStore = createBoundedMessageStore(512);
 // Bounded cache of already-downloaded inbound media, so a later reply to an
 // uncaptioned photo/video/document/voice note can still surface the original
 // file — see createQuotedMediaCache's doc comment in bridge_helpers.js.
@@ -524,10 +528,10 @@ async function startSocket() {
     markOnlineOnConnect: false,
     // Successes are counted where libsignal decrypts, not from upserts (Baileys also upserts local notices).
     makeSignalRepository: (...args) => decryptHealth.wrapRepository(DEFAULT_CONNECTION_CONFIG.makeSignalRepository(...args)),
-    // Baileys asks for this when a recipient's device could not decrypt what we sent (a stale session).
+    // Baileys asks for this when a recipient's device could not decrypt what we sent (a stale session), and for event responses.
     getMessage: async (key) => {
-      const message = messageForRetry(messageStore, key, lidToPhone);
-      if (!message) logger.warn({ msgId: key?.id }, 'a resend was asked for, but the message is not here: nothing sent');
+      const message = messageForRetry(sentStore, key, lidToPhone);
+      if (!message) logger.warn({ msgId: key?.id }, 'Baileys asked for a message this bridge did not send or no longer has');
       return message;
     },
   });

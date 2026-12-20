@@ -89,7 +89,7 @@ export function createBoundedMessageStore(limit = 512) {
 /**
  * What Baileys sends again when WhatsApp or a recipient's device could not use a message (its `getMessage`).
  *
- * Only our own message, and only back to the chat it was sent to: the key comes from the retry receipt, so an id
+ * `store` holds only what this bridge sent. A message goes only back to the chat it was sent to: the key comes from the retry receipt, so an id
  * alone must not move text into another chat. A one-to-one chat can be named by phone number or LID; `lidToPhone`
  * is the pairing's own mapping. Undefined means "not here" and nothing is sent again. An empty placeholder would
  * replace the real message with an empty one, and it would count as delivered.
