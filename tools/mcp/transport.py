@@ -146,7 +146,7 @@ def _build_mcp_http_client(
         configured_header_names=configured_header_names or set(),
     )
     kwargs: dict = {
-        "follow_redirects": True,
+        "follow_redirects": getattr(oauth_auth, "follow_redirects", True),
         "timeout": timeout,
         "transport": _make_mcp_body_cap_transport(httpx_mod, inner_transport),
         **_present(mounts=mounts, headers=headers or None, auth=oauth_auth),

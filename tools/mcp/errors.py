@@ -531,6 +531,8 @@ def _make_mcp_body_cap_transport(httpx_mod, inner_transport, limit: int = _MCP_H
             self._inner = inner
 
         async def handle_async_request(self, request):
+            if request.extensions.get("hermes_mcp_refused"):  # client_credentials.REFUSED: never leaves this process
+                return httpx_mod.Response(401, request=request)
             response = await self._inner.handle_async_request(request)
             declared = response.headers.get("content-length")
             with contextlib.suppress(ValueError):
@@ -642,7 +644,8 @@ def _get_auth_error_types() -> tuple:
             ([sdk_mod.HTTPStatusError] if sdk_mod is not None else []) + _optional_types("httpx", "HTTPStatusError")))
         auth_types = (*_optional_types("mcp.client.auth", "OAuthFlowError", "OAuthTokenError"),
                       *_optional_types("mcp.client.auth", "UnauthorizedError"),  # older SDKs
-                      *_optional_types("tools.mcp.auth", "OAuthNonInteractiveError"), *http_types)
+                      *_optional_types("tools.mcp.auth", "OAuthNonInteractiveError"),
+                      *_optional_types("tools.mcp.client_credentials", "ClientCredentialsError"), *http_types)
         _AUTH_ERROR_TYPES = (auth_types, http_types)
     return _AUTH_ERROR_TYPES
 

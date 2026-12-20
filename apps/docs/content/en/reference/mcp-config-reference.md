@@ -487,7 +487,8 @@ mcp_servers:
   a 401 for a freshly minted token, ends the integration for that run (`auth_failed` with a
   stable `code`). The next run starts fresh.
 - Requires the Streamable HTTP transport and `mcp >= 2.0`, which passes the sending task's context
-  to each request. `transport: sse` and the automatic SSE fallback are refused.
+  to each request. `transport: sse` and the automatic SSE fallback are refused. So are
+  `events: true`, `ssl_verify: false` and a `url` without https. Redirects are not followed.
 - Errors carry fixed text and a stable `code`. They never include a token, the client secret or a
   response body.
 

@@ -38,6 +38,8 @@ from tools.mcp.schema import (
 from tools.mcp.errors import (
     _TOOL_CALL_STATUSES, _auth_error_detail, _is_auth_error, _is_session_expired_error, _is_ts_session_gate_error,
     _mcp_call_failed_message)
+from tools.mcp.client_credentials import (
+    AUTH_FAILED_MSG, NOT_REPLAYED_MSG, ClientCredentialsError, begin_operation, is_client_credentials, run_operation)
 from tools.mcp.errors import liveness_for
 from tools.mcp.policy import (
     RetrySafety,
@@ -161,8 +163,12 @@ def _handle_auth_error_and_retry(server_name: str, exc: BaseException, retry_cal
     """OAuth recovery + one retry; None when *exc* is not an auth error. ``handle_401`` decides
     viability; if viable, signal a reconnect (fresh credentials), wait ready, retry once. Any
     failure returns the structured ``needs_reauth`` error so the model stops refreshing.
-    *swallowed_401* answers whether the wire saw a 401 for this call that the SDK folded into *exc*."""
+    *swallowed_401* answers whether the wire saw a 401 for this call that the SDK folded into *exc*.
+    ``auth: client_credentials`` servers never reach the OAuth manager: their run-bound recovery is
+    :func:`_handle_client_credentials_outcome`."""
     if not _is_auth_error(exc) and not swallowed_401():
+        return None
+    if is_client_credentials(getattr(_lookup_reconnectable_server(server_name), "_config", None)):
         return None
     from tools.mcp.auth.coordinator import get_manager
     try:
@@ -181,6 +187,46 @@ def _handle_auth_error_and_retry(server_name: str, exc: BaseException, retry_cal
     msg = _AUTH_FAILURE_MSG_BY_SHAPE.get(_http_auth_shape(server_name), _NEEDS_REAUTH_MSG)
     return _strike(server_name, msg.format(s=server_name, detail=_auth_error_detail(exc)),
                    needs_reauth=True, server=server_name)
+
+
+def _client_credentials_operation(server: Any, server_name: str, *, read_only: bool):
+    """``(operation, None)`` binding this call to the current agent run for an ``auth:
+    client_credentials`` server, ``(None, error)`` when it cannot be bound (fail closed, before any
+    transport work), ``(None, None)`` for every other server."""
+    if not is_client_credentials(getattr(server, "_config", None)):
+        return None, None
+    try:
+        return begin_operation(server, read_only=read_only), None
+    except ClientCredentialsError as exc:
+        return None, tool_error(str(exc), auth_failed=True, code=exc.code, server=server_name)
+
+
+def _bind_operation(cc_op, server: Any, call):
+    """*call* (a coroutine function) run under *cc_op* on every attempt, retries included."""
+    return call if cc_op is None else lambda: run_operation(cc_op, server, call)
+
+
+def _handle_client_credentials_outcome(server_name: str, exc: BaseException, retry_call, op_description: str,
+                                       *, cc_op):
+    """Map a failed client_credentials operation from the outcome its auth flow recorded — never
+    from the SDK's generic error text, which also covers unrelated 4xx/5xx. Nothing is replayed
+    here: the auth flow already spent the operation's one recovery (and replayed a read-only
+    request). Run-local outcomes are not breaker strikes: other runs share the connection."""
+    if isinstance(exc, ClientCredentialsError):
+        return tool_error(AUTH_FAILED_MSG.format(s=server_name, code=exc.code), auth_failed=True,
+                          code=exc.code, server=server_name)
+    if cc_op.unauthorized and not cc_op.read_only and not cc_op.refused:
+        # Any 401 on a write-capable call leaves its outcome unconfirmed, whatever recovery did next.
+        code = None if cc_op.outcome in ("write_unconfirmed", "recovered", None) else cc_op.outcome
+        logger.warning("MCP server '%s': %s got HTTP 401; write-capable call NOT replayed (outcome unconfirmed%s)",
+                       server_name, op_description, f", {code}" if code else "")
+        return tool_error(NOT_REPLAYED_MSG.format(s=server_name, t=op_description), outcome_uncertain=True,
+                          readback_required=True, server=server_name, **({"code": code} if code else {}))
+    if cc_op.unauthorized and cc_op.outcome != "recovered":
+        code = cc_op.outcome or "token_rejected"
+        return tool_error(AUTH_FAILED_MSG.format(s=server_name, code=code), auth_failed=True, code=code,
+                          server=server_name)
+    return None
 
 
 def _claim_tool_call_status(statuses: dict, code: int) -> bool:
@@ -765,6 +811,11 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *,
                 charge.refund()
             return error
         read_only = classify_retry_safety(server_name, tool_name) is RetrySafety.SAFE_READ_ONLY
+        cc_op, error = _client_credentials_operation(server, server_name, read_only=read_only)
+        if error is not None:
+            for charge in booked:
+                charge.refund()
+            return error
         with _store.lock:
             parallel = _server_key(server_name) in _store.parallel_safe
         image_paths: list[str] = []
@@ -794,7 +845,8 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *,
                         server, server_name, tool_name, args, _on_progress if report is not None else None,
                         meta=meta)
                 except Exception as exc:
-                    if _never_reached_server(exc) or 401 in statuses.values():
+                    uncertain = cc_op is not None and not read_only and not cc_op.refused  # reported as "may have run": stays charged
+                    if _never_reached_server(exc) or (401 in statuses.values() and not uncertain):
                         reached_server = prev_reached
                     raise
             if getattr(server, "_mark_session_proven", None) is not None:
@@ -813,10 +865,11 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *,
         )
         auth = partial(_handle_auth_error_and_retry,
                        swallowed_401=partial(_claim_tool_call_401, statuses))
+        cc_outcome = () if cc_op is None else (partial(_handle_client_credentials_outcome, cc_op=cc_op),)
         try:
             text = _dispatch(
-                server_name, server, op, _call, tool_timeout,
-                (_handle_stdio_child_exited_and_retry, auth, session_expired),
+                server_name, server, op, _bind_operation(cc_op, server, _call), tool_timeout,
+                (_handle_stdio_child_exited_and_retry, *cc_outcome, auth, session_expired),
                 _on_failure, record_outcome=True)
         finally:
             if not reached_server:
@@ -838,6 +891,9 @@ def _make_utility_handler(op: str, log_label: str, rpc, render, required: Option
                 return tool_error(f"MCP server '{server_name}' is not connected")
             if required and not args.get(required):
                 return tool_error(f"Missing required parameter '{required}'")
+            cc_op, error = _client_credentials_operation(server, server_name, read_only=True)
+            if error is not None:
+                return error
 
             statuses: dict = {}
 
@@ -850,9 +906,10 @@ def _make_utility_handler(op: str, log_label: str, rpc, render, required: Option
                 return json.dumps(render(result, server_name), ensure_ascii=False)
             auth = partial(_handle_auth_error_and_retry, swallowed_401=partial(_claim_tool_call_401, statuses))
             session_expired = partial(_handle_session_expired_and_retry, swallowed_404=partial(_claim_tool_call_404, statuses))
+            cc_outcome = () if cc_op is None else (partial(_handle_client_credentials_outcome, cc_op=cc_op),)
             return _dispatch(
-                server_name, server, op, _call, tool_timeout,
-                (auth, session_expired),
+                server_name, server, op, _bind_operation(cc_op, server, _call), tool_timeout,
+                (*cc_outcome, auth, session_expired),
                 lambda exc: logger.error("MCP %s/%s failed: %s", server_name, log_label, exc))
         return _handler
     return _factory
@@ -1430,7 +1487,9 @@ def _connection_identity(config: dict) -> tuple:
 
     return (config_fingerprint(config), _frozen(config.get("env")), _frozen(config.get("headers")),
             _auth_type(config), _frozen(config.get("client_cert")), _frozen(config.get("client_key")),
-            config.get("ssl_verify", True), bool(config.get("strict_redirect_headers")))
+            config.get("ssl_verify", True), bool(config.get("strict_redirect_headers")),
+            # App, secret and verifier pins: a change of any of them is another login. Only the hash is kept.
+            _identity_digest([config.get("client_credentials")]))
 
 
 def _auth_type(config: dict) -> str:
@@ -1480,7 +1539,7 @@ def _same_server_route(server: Any, config: dict, *, cross_profile: bool = False
         return True
     # Identities match, so both sides carry the same normalised auth type.
     recorded = getattr(server, "_resolved_identity", None)
-    return (_auth_type(config) != "oauth" and recorded is not None
+    return (_auth_type(config) not in ("oauth", "client_credentials") and recorded is not None
             and resolved_identity is not None and recorded == resolved_identity)
 
 
