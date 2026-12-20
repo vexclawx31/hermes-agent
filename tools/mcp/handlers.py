@@ -215,7 +215,7 @@ def _handle_client_credentials_outcome(server_name: str, exc: BaseException, ret
     if isinstance(exc, ClientCredentialsError):
         return tool_error(AUTH_FAILED_MSG.format(s=server_name, code=exc.code), auth_failed=True,
                           code=exc.code, server=server_name)
-    if cc_op.unauthorized and not cc_op.read_only:
+    if cc_op.unauthorized and not cc_op.read_only and not cc_op.refused:
         # Any 401 on a write-capable call leaves its outcome unconfirmed, whatever recovery did next.
         code = None if cc_op.outcome in ("write_unconfirmed", "recovered", None) else cc_op.outcome
         logger.warning("MCP server '%s': %s got HTTP 401; write-capable call NOT replayed (outcome unconfirmed%s)",
@@ -845,7 +845,7 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *,
                         server, server_name, tool_name, args, _on_progress if report is not None else None,
                         meta=meta)
                 except Exception as exc:
-                    uncertain = cc_op is not None and not read_only  # reported as "may have run": stays charged
+                    uncertain = cc_op is not None and not read_only and not cc_op.refused  # reported as "may have run": stays charged
                     if _never_reached_server(exc) or (401 in statuses.values() and not uncertain):
                         reached_server = prev_reached
                     raise
@@ -1485,11 +1485,11 @@ def _connection_identity(config: dict) -> tuple:
     def _frozen(value):
         return json.dumps(value or {}, sort_keys=True, default=str)
 
-    cc = config.get("client_credentials") if isinstance(config.get("client_credentials"), dict) else {}
     return (config_fingerprint(config), _frozen(config.get("env")), _frozen(config.get("headers")),
             _auth_type(config), _frozen(config.get("client_cert")), _frozen(config.get("client_key")),
             config.get("ssl_verify", True), bool(config.get("strict_redirect_headers")),
-            _frozen({k: cc.get(k) for k in ("token_url", "client_id", "scope")}))  # never the secret
+            # App, secret and verifier pins: a change of any of them is another login. Only the hash is kept.
+            _identity_digest([config.get("client_credentials")]))
 
 
 def _auth_type(config: dict) -> str:

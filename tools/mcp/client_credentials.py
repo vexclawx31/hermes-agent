@@ -78,10 +78,13 @@ _VERIFY_PAGE_SIZE = 50
 _VERIFY_MAX_PAGES = 5
 _OAUTH_ERROR_CODE = re.compile(r"^[a-z_]{1,64}$")
 _UNRESOLVED_PLACEHOLDER = re.compile(r"\$\{[^}]*\}")
+# What keeps a connection up: the only methods sent with the connection's own token. Everything else belongs to a run.
+_MAINTENANCE_METHODS = frozenset({
+    "server/discover", "initialize", "ping", "tools/list", "resources/list", "resources/templates/list", "prompts/list",
+    "logging/setLevel"})
 # JSON-RPC methods with no server-side effects: safe to replay once after a 401 + re-mint.
-_REPLAY_SAFE_METHODS = frozenset({
-    "server/discover", "initialize", "ping", "tools/list", "resources/list", "resources/templates/list", "resources/read",
-    "prompts/list", "prompts/get", "completion/complete", "logging/setLevel"})
+_REPLAY_SAFE_METHODS = _MAINTENANCE_METHODS | {"resources/read", "prompts/get", "completion/complete"}
+REFUSED = "hermes_mcp_refused"  # request extension: the transport answers 401 itself, nothing is sent (errors.py)
 
 
 class ClientCredentialsError(PermissionError):
@@ -434,15 +437,27 @@ def _jsonrpc_methods(request: Any) -> Optional[list]:
     return [m.get("method") for m in messages]
 
 
-def is_replay_safe(request: Any) -> bool:
-    """Whether *request* may be resent after a 401: session GET/DELETE, notifications, responses and
-    side-effect-free JSON-RPC methods. ``tools/call`` and unknown methods are never replayed here."""
+def _only(request: Any, allowed: frozenset) -> bool:
+    """Session GET/DELETE, notifications, responses and the JSON-RPC methods *allowed*."""
     if request.method in ("GET", "DELETE"):
         return True
     methods = _jsonrpc_methods(request)
     if methods is None:
         return False
-    return all(m is None or m in _REPLAY_SAFE_METHODS or str(m).startswith("notifications/") for m in methods)
+    return all(m is None or m in allowed or str(m).startswith("notifications/") for m in methods)
+
+
+def is_replay_safe(request: Any) -> bool:
+    """Whether *request* may be resent after a 401. ``tools/call`` and unknown methods are never replayed here."""
+    return _only(request, _REPLAY_SAFE_METHODS)
+
+
+def _refuse(request: Any) -> Any:
+    """Answered 401 by our own transport without being sent. Raising instead would tear down the connection that other
+    runs share; sending it without our token would leave it to the server, or to other configured credentials."""
+    request.headers.pop("Authorization", None)
+    request.extensions = {**request.extensions, REFUSED: True}
+    return request
 
 
 def _is_tools_call(request: Any) -> bool:
@@ -547,6 +562,10 @@ def open_connection(server_name: str, url: str, config: dict, *, httpx_mod: Any 
         raise ClientCredentialsError(server_name, "config_error", "requires the Streamable HTTP transport")
     if events_enabled(config):  # its requests belong to no run, so they would go out without a token
         raise ClientCredentialsError(server_name, "config_error", "events are not supported with this login")
+    if not url.lower().startswith("https://"):  # *url* is the resolved destination, live endpoints included
+        raise ClientCredentialsError(server_name, "config_error", "the server url must be https")
+    if config.get("ssl_verify", True) is False:
+        raise ClientCredentialsError(server_name, "config_error", "ssl_verify: false is refused with this login")
     if not sdk_supports_run_binding():
         raise ClientCredentialsError(server_name, "config_error",
                                      "installed mcp SDK cannot carry run-bound tokens (needs mcp >= 2.0)")
@@ -562,6 +581,7 @@ class Operation:
     read_only: bool
     recovery_used: bool = False
     unauthorized: bool = False
+    refused: bool = False  # unauthorized, and nothing was ever sent
     outcome: Optional[str] = None  # None | "recovered" | "write_unconfirmed" | terminal error code
 
     def provider(self, connection: ConnectionBinding) -> ClientCredentialsTokenProvider:
@@ -611,16 +631,14 @@ def make_auth(connection: ConnectionBinding, httpx_mod: Any = None):
 
         async def async_auth_flow(self, request):
             if _origin(request.url) != connection.origin:
-                yield request  # never present the app token to another origin
+                yield _refuse(request)  # the app token is for this destination only, and so is the request
                 return
             op = _OPERATION.get()
-            if op is None and not is_replay_safe(request):
-                # A run-originated method with no admitted run: never lend it the connection token.
-                # Raising here would tear down the transport shared by other runs, so the request
-                # goes out without credentials and fails on its own.
-                logger.warning("MCP server '%s': client_credentials request without an admitted run sent "
-                               "unauthenticated (no_run_binding)", connection.server_name)
-                yield request
+            if op is None and not _only(request, _MAINTENANCE_METHODS):
+                # A run's method without an admitted run: never lend it the connection token.
+                logger.warning("MCP server '%s': client_credentials request without an admitted run refused, "
+                               "not sent (no_run_binding)", connection.server_name)
+                yield _refuse(request)
                 return
             if op is None:
                 token = await connection.provider.token()  # connection-scoped: a failure reconnects
@@ -630,8 +648,9 @@ def make_auth(connection: ConnectionBinding, httpx_mod: Any = None):
                     provider = op.provider(connection)
                     token = await provider.token()
                 except ClientCredentialsError as exc:  # run-local: fail this request, not the transport
+                    op.refused = not op.unauthorized  # else an earlier request of this operation was sent
                     op.unauthorized, op.outcome = True, exc.code
-                    yield request
+                    yield _refuse(request)
                     return
             request.headers["Authorization"] = f"Bearer {token}"
             response = yield request

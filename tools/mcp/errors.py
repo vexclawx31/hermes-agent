@@ -531,6 +531,8 @@ def _make_mcp_body_cap_transport(httpx_mod, inner_transport, limit: int = _MCP_H
             self._inner = inner
 
         async def handle_async_request(self, request):
+            if request.extensions.get("hermes_mcp_refused"):  # client_credentials.REFUSED: never leaves this process
+                return httpx_mod.Response(401, request=request)
             response = await self._inner.handle_async_request(request)
             declared = response.headers.get("content-length")
             with contextlib.suppress(ValueError):

@@ -29,7 +29,7 @@ from tools.mcp import transport as _mcp_config
 from tools.mcp import transport as _transport
 from tools.mcp.auth import HermesTokenStorage, _oauth_interactive_enabled
 from tools.mcp.auth.flows import contextvar_set
-from tools.mcp.client_credentials import open_connection
+from tools.mcp.client_credentials import ClientCredentialsError, open_connection
 from tools.mcp.elicitation import ElicitationHandler, SamplingHandler
 from tools.mcp.structured_output import install_lenient_output_validation
 from tools.mcp.errors import (

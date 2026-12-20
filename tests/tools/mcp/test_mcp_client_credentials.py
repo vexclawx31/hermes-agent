@@ -27,6 +27,7 @@ import pytest
 
 from tools.mcp import client_credentials as cc
 from tools.mcp.connection import sdk_httpx
+from tools.mcp.errors import _make_mcp_body_cap_transport
 from tools.mcp.models import get_runtime_store
 
 httpx = sdk_httpx()
@@ -183,12 +184,13 @@ class _Server:
         self.name, self._cc_connection, self._config = NAME, connection, _server_config()
 
 
-async def _request(connection, fake, op, method, *, tool=None):
+async def _request(connection, fake, op, method, *, tool=None, url=MCP_URL):
     """One JSON-RPC POST through the connection's auth, as *op* (None = maintenance)."""
     params = {"name": tool, "arguments": {}} if tool else {}
     async def _send():
-        async with httpx.AsyncClient(transport=httpx.MockTransport(fake), auth=connection.auth(httpx)) as client:
-            return await client.post(MCP_URL, json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+        async with httpx.AsyncClient(transport=_make_mcp_body_cap_transport(httpx, httpx.MockTransport(fake)),
+                                     auth=connection.auth(httpx)) as client:
+            return await client.post(url, json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
     if op is None:
         return await _send()
     return await cc.run_operation(op, _Server(connection), _send)
@@ -323,7 +325,7 @@ def test_calls_outside_an_admitted_run_fail_closed():
     async def _unbound_tools_call():  # defence in depth below the handler: no token is lent
         return await _request(server._cc_connection, fake, None, "tools/call", tool="write_tool")
     assert asyncio.run(_unbound_tools_call()).status_code == 401
-    assert fake.calls() == [(None, "write_tool")] and fake.token_requests == []
+    assert fake.mcp == [] and fake.token_requests == []
 
 
 def test_each_run_gets_a_fresh_token_released_at_run_end():
@@ -587,7 +589,7 @@ def live(request, monkeypatch, tmp_path):
     fake.speaks = speaks
     config = {**_server_config(), "protocol": protocol, "headers": {"X-Client": "hermes"}}
     monkeypatch.setattr(transport, "_make_mcp_body_cap_transport", lambda httpx_mod, *_a, **_k:
-                        httpx_mod.MockTransport(fake))
+                        _make_mcp_body_cap_transport(httpx_mod, httpx_mod.MockTransport(fake)))
     monkeypatch.setattr(transport, "_mcp_proxy_mounts", lambda *_a, **_k: None)
     real_open = cc.open_connection
     monkeypatch.setattr(connection, "open_connection", lambda name, url, config: real_open(
@@ -663,10 +665,81 @@ def test_sdk_a_rejected_read_is_given_back(live, given_back):
     assert given_back == [1]
 
 
-def test_events_are_refused_with_this_login():
-    with pytest.raises(cc.ClientCredentialsError, match="events are not supported") as info:
-        cc.open_connection(NAME, MCP_URL, {**_server_config(), "events": True}, httpx_mod=httpx)
+@pytest.mark.parametrize("url, extra, said", [
+    (MCP_URL, {"events": True}, "events are not supported"), (MCP_URL, {"ssl_verify": False}, "ssl_verify"),
+    ("http" + MCP_URL.removeprefix("https"), {}, "must be https"), ("http://127.0.0.1:9/mcp", {}, "must be https")])
+def test_settings_that_cannot_keep_the_promises_are_refused(url, extra, said):
+    with pytest.raises(cc.ClientCredentialsError, match=said) as info:
+        cc.open_connection(NAME, url, {**_server_config(), **extra}, httpx_mod=httpx)
     assert info.value.code == "config_error"
+
+
+@pytest.mark.parametrize("method", ["tools/call", "resources/read", "prompts/get", "completion/complete", "events/list", "x/new"])
+def test_a_run_method_without_a_run_is_never_sent(method):
+    fake = FakeLinear()
+    response = asyncio.run(_request(_connection(fake), fake, None, method))
+    assert response.status_code == 401 and fake.mcp == [] and fake.token_requests == []
+
+
+def test_a_request_to_another_destination_is_never_sent():
+    fake = FakeLinear()
+    connection = _connection(fake)
+
+    async def _go():
+        with cc.agent_run("run-1"):
+            op = cc.begin_operation(_Server(connection), read_only=True)
+            return await _request(connection, fake, op, "tools/call", tool="read_tool", url="https://elsewhere.example/mcp")
+    assert asyncio.run(_go()).status_code == 401 and fake.mcp == []
+
+
+def test_an_operation_whose_run_ended_is_never_sent_and_not_called_uncertain():
+    from tools.mcp import handlers
+    fake = FakeLinear()
+    connection = _connection(fake)
+
+    async def _go():
+        with cc.agent_run("run-1") as admission:
+            op = cc.begin_operation(_Server(connection), read_only=False)
+
+            async def _late():
+                admission.close()  # after the token was minted, before the request
+                async with httpx.AsyncClient(transport=_make_mcp_body_cap_transport(httpx, httpx.MockTransport(fake)),
+                                             auth=connection.auth(httpx)) as client:
+                    return await client.post(MCP_URL, json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                                            "params": {"name": "write_tool", "arguments": {}}})
+            return op, await cc.run_operation(op, _Server(connection), _late)
+    op, response = asyncio.run(_go())
+    assert response.status_code == 401 and fake.mcp == [] and op.refused
+    said = json.loads(handlers._handle_client_credentials_outcome(NAME, RuntimeError("401"), None, "write_tool", cc_op=op))
+    assert said["auth_failed"] is True and "outcome_uncertain" not in said
+
+
+@pytest.mark.parametrize("error, advice", [
+    (cc.ClientCredentialsError(NAME, "config_error", "x"), "client_credentials settings change"),
+    (PermissionError("no"), "permanent error, parking"), (FileNotFoundError("npx"), "permanent error, parking")])
+def test_a_permanent_first_connect_failure_parks_with_the_right_advice(monkeypatch, caplog, error, advice):
+    from tools.mcp import connection
+    server = connection.MCPServerTask(NAME)
+
+    async def _parked(*_a, **_k):
+        return False
+    monkeypatch.setattr(server, "_park_initial_failure", _parked)
+    with caplog.at_level("DEBUG", logger="tools.mcp.client"):
+        asyncio.run(server._on_initial_connect_error(error, error, "permanent", connection._RetryBudget()))
+    assert advice in caplog.text
+
+
+@pytest.mark.parametrize("change", [
+    {"client_secret": "rotated"}, {"client_id": "client-2"}, {"scope": "read"},
+    {"verify": {**VERIFY, "actor_id": "app-user-2"}}, {"verify": {**VERIFY, "organization_id": "org-2"}},
+    {"verify": {**VERIFY, "team_keys": ["OTHER"]}}])
+def test_a_changed_login_never_reuses_the_connection(change):
+    from tools.mcp.handlers import _connection_identity, _same_server_route
+    today, changed = _server_config(), _server_config()
+    changed["client_credentials"] = {**changed["client_credentials"], **change}
+    assert _same_server_route(_route_server(today, "d"), _server_config())
+    assert not _same_server_route(_route_server(today, "d"), changed)
+    assert SECRET not in repr(_connection_identity(today)) and "rotated" not in repr(_connection_identity(changed))
 
 
 def test_sdk_handler_outside_a_run_fails_closed_before_any_request(live):
