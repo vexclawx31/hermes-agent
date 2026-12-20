@@ -82,6 +82,7 @@ class TurnFacadeMixin:
         from agent.review_idle_queue import QUEUE as _review_queue
         from agent.subagent_lifecycle import bind_subagent_parent
         from agent.interrupt_scope import track_in_interrupt_scope
+        from tools.mcp.client_credentials import agent_run as mcp_agent_run
         from agent.turn_facade_lease import admit_durable_turn_lease, carry_unadmitted_user_message
         from hermes_cli.observability.relay_shared_metrics import finish_task_run, start_task_run
         from tools.connectors.data_use import bind_session_data_use
@@ -177,10 +178,11 @@ class TurnFacadeMixin:
 
             # Use the builder's turn label, not skill/memory write provenance. An ordinary turn
             # masks any inherited fork context, while a fork worker already owns its binding.
+            # mcp_agent_run: MCP ``auth: client_credentials`` tokens belong to this admitted run and end with it.
             with (bind_detached_fork_origin(getattr(self, "_turn_origin", None) or ""),
                   bind_subagent_parent(self), scoped_runtime_main({}), track_in_interrupt_scope(self),
                   bind_session_data_use(data_use_requirement(conversation_history)),
-                  bind_terminal_task(effective_task_id)):
+                  bind_terminal_task(effective_task_id), mcp_agent_run(relay_turn_id)):
                 try:
                     if lease is not None:
                         lease.start()

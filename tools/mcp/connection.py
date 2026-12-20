@@ -29,6 +29,7 @@ from tools.mcp import transport as _mcp_config
 from tools.mcp import transport as _transport
 from tools.mcp.auth import HermesTokenStorage, _oauth_interactive_enabled
 from tools.mcp.auth.flows import contextvar_set
+from tools.mcp.client_credentials import open_connection
 from tools.mcp.elicitation import ElicitationHandler, SamplingHandler
 from tools.mcp.structured_output import install_lenient_output_validation
 from tools.mcp.errors import (
@@ -117,7 +118,7 @@ def _header_auth_park_key(identity: Optional[str], config: dict) -> str:
 
 class MCPServerTask:
     _MCP_CONTENT_TYPES = _MCP_CONTENT_TYPES
-    _REMOTE_REBIND_KEYS = ("url", "auth", "oauth", "headers", "transport", "client_cert", "client_key")
+    _REMOTE_REBIND_KEYS = ("url", "auth", "oauth", "client_credentials", "headers", "transport", "client_cert", "client_key")
 
     def __init__(self, name: str):
         self.name = name
@@ -150,6 +151,7 @@ class MCPServerTask:
         self._was_parked: bool = False
         self._park_reason: Optional[str] = None
         self._last_park_line: Optional[str] = None
+        self._cc_connection: Optional[Any] = None  # auth: client_credentials binding for the live connect
         self._auth_park: Optional[tuple] = None
         self._header_auth_park: Optional[str] = None
         self._sends_header_credentials = False
@@ -649,7 +651,7 @@ class MCPServerTask:
                 and not config.get("skip_preflight")
                 and liveness_for(self.name).kind != "server_json"
                 and not self._ready.is_set()
-                and self._auth_type != "oauth"
+                and self._auth_type not in ("oauth", "client_credentials")  # a token-less probe sees HTML or a 401
             ):
                 await self._preflight_content_type(
                     config["url"],
@@ -1127,7 +1129,17 @@ class MCPServerTask:
         self._ready.clear()
         return "reconnect"
 
+    def _close_cc_connection(self) -> None:
+        """Drop this connect's ``client_credentials`` maintenance token (run tokens are run-owned)."""
+        binding, self._cc_connection = getattr(self, "_cc_connection", None), None
+        if binding is not None:
+            binding.close()
+
     def _build_oauth_auth(self, url: str, config: dict):
+        if self._auth_type == "client_credentials":  # config errors propagate: fail closed, park as auth
+            self._close_cc_connection()
+            self._cc_connection = open_connection(self.name, url, config)
+            return self._cc_connection.auth()
         if self._auth_type != "oauth":
             return None
         try:
@@ -1280,6 +1292,12 @@ class MCPServerTask:
                 _release_spawned_children(self.name, new_pids)
 
     async def _run_http(self, config: dict):
+        try:
+            return await self._run_http_connect(config)
+        finally:
+            self._close_cc_connection()
+
+    async def _run_http_connect(self, config: dict):
         if not _ensure_mcp_sdk():
             raise _sdk_unavailable_error(self.name)
         inputs, configured_header_names = _connect_inputs(self.name, config)
@@ -1299,9 +1317,12 @@ class MCPServerTask:
             bool(config.get("strict_redirect_headers")),
         )
         handshake_before = self.initialize_result
+        cc_connection = self._cc_connection if self._auth_type == "client_credentials" else None
+        if cc_connection is not None:
+            await cc_connection.provider.token()  # minted and verified before anything is sent
         if config.get("transport") == "sse":
             return await self._serve_sse(common, float(connect_timeout), handshake_before, read_timeout=read_timeout)
-        if self._sse_fallback:
+        if self._sse_fallback and cc_connection is None:
             logger.info("MCP server '%s': using latched SSE fallback transport", self.name)
             return await self._serve_sse(common, float(connect_timeout), handshake_before, read_timeout=read_timeout)
         transport_cm = self._streamable_http_transport(*common, configured_header_names, read_timeout=read_timeout)
@@ -1312,7 +1333,8 @@ class MCPServerTask:
             if rejected is not None:
                 raise rejected from exc
             http_detail = _describe_http_failure(exc, self._http_rejection)
-            if self._ever_connected or common[-1] or not _is_streamable_http_rejection(exc):
+            if (self._ever_connected or common[-1] or cc_connection is not None
+                    or not _is_streamable_http_rejection(exc)):
                 if http_detail != str(_unwrap_exception_group(exc)):
                     raise ConnectionError(f"MCP server '{self.name}': Streamable HTTP connect failed ({http_detail})") from exc
                 raise
