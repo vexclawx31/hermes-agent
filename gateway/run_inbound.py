@@ -1235,7 +1235,18 @@ class GatewayInboundMixin(
             _reply = await self._hm_clarify_reply(event, source, _quick_key)
         if _reply is None:
             _reply = await self._hm_slash_confirm_reply(event, _quick_key)
+        if _reply is None:
+            _reply = self._hm_private_approval_reply(event)
         return _reply
+
+    def _hm_private_approval_reply(self, event: MessageEvent) -> Optional[str]:
+        """``approve`` or ``deny`` without the slash, for an approval request that was sent to this private chat
+        (``approval.shared_chat``); None when the message is anything else. The same rights and rules as ``/approve``."""
+        from approval import shared_chat
+        word = shared_chat.plain_word(event)
+        if word is None or self._check_slash_access(event.source, "approve" if word[0] else "deny") is not None:
+            return None
+        return shared_chat.answer(event.source, word[1], approve=word[0], sent=shared_chat.sent_at(event))
 
     async def _hm_pre_turn_intercepts(
         self, event: MessageEvent, source: SessionSource, _quick_key: str, is_internal: bool

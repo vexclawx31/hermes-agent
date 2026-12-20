@@ -26,12 +26,14 @@ logger = logging.getLogger("approval.gate")
 class _ApprovalEntry:
     """One pending dangerous-command approval inside a gateway session."""
     __slots__ = ("authority", "cancelled", "card_deny_only", "data", "event", "expired", "identity", "observers",
-                 "owner", "private", "reason", "result", "settle", "text_deny_only")
+                 "owner", "private", "reason", "result", "settle", "shown_at", "text_deny_only")
 
     def __init__(self, data: dict):
         self.owner = None
         # A request that goes to one person's private chat (``take_route``).
         self.private = None
+        # When that message was confirmed as delivered (wall clock); None until then.
+        self.shown_at: float | None = None
         # Coalescing key: a digest of what will EXECUTE (set by the waiter), not just the possibly
         # redacted text in ``data``. Kept off ``data`` like ``authority``.
         self.identity = _identity_digest(data.get("command", ""))
@@ -117,7 +119,7 @@ def _poll_event(event: threading.Event, session_key: str, *, interrupt_log: str,
     withdrawn prompt without inventing a user refusal."""
     deadline = time.monotonic() + max(_ctx._get_approval_timeout() if timeout_s is None else timeout_s, 0)
     heartbeat = activity_heartbeat("waiting for user approval")
-    with human_wait_window(session_key):
+    with human_wait_window(session_key, max_seconds=timeout_s):
         while True:
             # The poll loop below is verifiably blocked on a human answer (the user tapping approve/deny on
             # the gateway surface), bounded by the approval timeout. Record it as human-wait time so the
@@ -323,6 +325,8 @@ def _await_gateway_decision(session_key: str, notify_cb, approval_data: dict, *,
             # a request that is gone for one that belongs in the turn's chat.
             notify_cb(dict(entry.data) if entry.private is None
                       else {**entry.data, shared_chat.PRIVATE_KEY: entry.private})
+            if entry.private is not None:
+                entry.shown_at = time.time()
             approval_published()
             # Bounded delivery trace (#138133): the notifier completed without raising, which is
             # the last record the wait side has of the prompt until it settles. Correlation only —

@@ -1452,7 +1452,8 @@ class GatewaySlashCommandsMixin(
         signalling the event resumes them so the command executes inline (same flow as the CLI)."""
         from approval.gate import approve_gateway_text_requests
         from approval import shared_chat
-        redirected = shared_chat.answer(event.source, event.get_command_args().split(), approve=True)
+        redirected = shared_chat.answer(event.source, event.get_command_args().split(), approve=True,
+                                        sent=shared_chat.sent_at(event))
         if redirected is not None:
             return redirected
         # Args: "all", "all session", "all always", "session", "always" ("always" beats "session").
@@ -1483,7 +1484,8 @@ class GatewaySlashCommandsMixin(
         """
         from approval.gate import resolve_gateway_approval
         from approval import shared_chat
-        redirected = shared_chat.answer(event.source, event.get_command_args().split(), approve=False)
+        redirected = shared_chat.answer(event.source, event.get_command_args().split(), approve=False,
+                                        sent=shared_chat.sent_at(event))
         if redirected is not None:
             return redirected
         # A leading "all" denies every pending command; the rest (or the whole arg string without

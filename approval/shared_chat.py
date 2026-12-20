@@ -20,7 +20,7 @@ import contextvars
 import logging
 import re
 from dataclasses import dataclass
-from typing import Any, NamedTuple, Optional
+from typing import Any, Iterable, NamedTuple, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -186,12 +186,42 @@ def code_of(request_id: Any) -> str:
     return str(request_id or "")[:4].upper()
 
 
-def pending_for(source: Any) -> list[tuple[str, str]]:
-    """``(session_key, request_id)`` of every redirected request waiting for this person in this chat."""
+def pending_for(source: Any) -> list[tuple[str, str, Optional[float]]]:
+    """``(session_key, request_id, when its message was delivered)`` of every redirected request waiting for this person
+    in this chat."""
     from approval import gate
     with gate._lock:
-        return [(key, str(entry.data.get("request_id"))) for key, queue in gate._gateway_queues.items()
+        return [(key, str(entry.data.get("request_id")), entry.shown_at) for key, queue in gate._gateway_queues.items()
                 for entry in queue if entry.private is not None and entry.private.is_answer_from(source)]
+
+
+# A plain answer counts from this long after the message was delivered: one sent before, or in the same moment, was not
+# about it (Jamal, 2026-12-20: plain approve if only one is waiting).
+_PLAIN_ANSWER_AFTER_S = 5.0
+
+
+def sent_at(event: Any) -> float:
+    """When the person sent *event*, as early as anything says: its arrival here, or the platform's own clock."""
+    raw = getattr(event, "raw_message", None)
+    said = [getattr(event, "_received_at", None), raw.get("timestamp") if isinstance(raw, dict) else None]
+    with contextlib.suppress(Exception):
+        said.append(event.timestamp.timestamp())
+    return min((float(t) for t in said if isinstance(t, (int, float)) and not isinstance(t, bool) and t > 0), default=0.0)
+
+
+def plain_word(event: Any) -> Optional[tuple[bool, list[str]]]:
+    """``(approve, words after it)`` when the whole message is ``approve`` or ``deny``, with or without a code that is
+    waiting, typed without the slash, and a redirected request waits for this person here. Else None: ordinary text.
+    Only these two words: a "yes" in a conversation is not an answer to this."""
+    text = str(getattr(event, "text", "") or "")
+    words = text.strip().rstrip(".!").split()
+    if (not words or len(words) > 2 or words[0].lower() not in ("approve", "deny") or getattr(event, "media_urls", None)
+            or not _redirects(event.source)):
+        return None
+    waiting = {code_of(request_id) for _, request_id, _ in pending_for(event.source)}
+    if not waiting or (len(words) == 2 and words[1].upper() not in waiting):
+        return None
+    return words[0].lower() == "approve", words[1:]
 
 
 # The exact arguments ``/approve`` takes for a chat's own requests.
@@ -222,33 +252,51 @@ def not_for_another_prompt(event: Any) -> bool:
             and bool(event.get_command_args().strip()))
 
 
-def answer(source: Any, words: list[str], approve: bool) -> Optional[str]:
-    """Handle ``/approve`` or ``/deny``. ``None`` when it is not about a redirected request: the normal handling
-    goes on. A redirected request is answered by its code only, so nobody releases one they have not read, or one
+def _whats_waiting(codes: Iterable[str], verb: str) -> str:
+    """What to send instead, with the codes really waiting for this person here: never an example, which gets typed. Read
+    by nobody else (one-to-one chat, ``pending_for``), and still an answer of its own: naming a code settles nothing."""
+    codes = list(codes)
+    if not codes:
+        return "No request from a group is waiting for you here any more."
+    if len(codes) == 1:
+        return f"One request is waiting here. Read the message with the code {codes[0]}, then send `/{verb} {codes[0]}`."
+    return ("Several requests are waiting here. Read the message with the code, then send the one you mean: "
+            + ", ".join(f"`/{verb} {code}`" for code in codes) + ".")
+
+
+def answer(source: Any, words: list[str], approve: bool, sent: float = 0.0) -> Optional[str]:
+    """Handle ``/approve`` or ``/deny``, sent at *sent*. ``None`` when it is not about a redirected request: the normal
+    handling goes on. A code names its request. Without one, the answer is for the only request waiting in this chat, of
+    either kind, and only if its message had been there for a few seconds: nobody releases one they have not seen, or one
     that came in after the one they meant. Anything unclear settles nothing, here or in the normal handling."""
     from approval import gate
     if not _redirects(source):
         return None
-    waiting = {code_of(request_id): (session_key, request_id) for session_key, request_id in pending_for(source)}
+    waiting = {code_of(request_id): (session_key, request_id, shown) for session_key, request_id, shown in pending_for(source)}
     verb = "approve" if approve else "deny"
     word = words[0].strip("`").upper() if words else ""
+    own = gate.has_blocking_approval(_session_key_for(source))
+    if not words and len(waiting) == 1 and not own:
+        ((word, (_, _, shown)),) = waiting.items()
+        if shown is None or sent < shown + _PLAIN_ANSWER_AFTER_S:
+            return f"That request came in only just now. Nothing was changed. {_whats_waiting(waiting, verb)}"
+        words = [word]
     if word in waiting and (len(words) == 1 or not approve):
-        session_key, request_id = waiting[word]
+        session_key, request_id, _ = waiting[word]
         count = gate.resolve_gateway_approval(session_key, "once" if approve else "deny", request_id=request_id,
                                               private_actor=getattr(source, "user_id", None))
         if not count:
-            if request_id in [pending for _, pending in pending_for(source)]:
+            if request_id in [pending for _, pending, _ in pending_for(source)]:
                 return f"The request could not be shown in full, so it can only be refused: `/deny {word}`. Nothing was changed."
             return EXPIRED_LINE
         logger.info("redirected approval answered: %s (request_id=%s)", verb, request_id)
         return ("✅ Approved, this one time. I'll carry on in the group." if approve
                 else "🚫 Refused. The step was not run.")
-    own = gate.has_blocking_approval(_session_key_for(source))
     if not _is_ordinary(words, approve):
         hint = "" if approve or not own else " To refuse the request of this chat: `/deny`, or `/deny` and a reason of a few words."
-        return f"No request with that code is waiting here. Nothing was changed. Use `/{verb}` with the code from the message.{hint}"
+        return f"No request with that code is waiting here. Nothing was changed. {_whats_waiting(waiting, verb)}{hint}"
     if waiting and (not own or not words):  # a bare answer could mean either
-        return f"Please use the code from the message, like `/{verb} 4F2A`. Nothing was changed."
+        return f"Nothing was changed. {_whats_waiting(waiting, verb)}"
     return None
 
 
@@ -282,5 +330,6 @@ def private_text(command: str, description: str, request_id: Any, prefix: str) -
     code, fence = code_of(request_id), code_fence(command)
     return (f"⚠️ **{ea_header_text()}**\nYou asked for this in a group.\n\n{fence}\n{command}\n{fence}\n"
             f"{ea_reason_label_text()}: {description}\n\n"
-            f"Reply `{prefix}approve {code}` to run it once, or `{prefix}deny {code}` to refuse.\n"
+            f"Reply `{prefix}approve` to run it once, or `{prefix}deny` to refuse. "
+            f"If several requests are waiting, add its code: `{prefix}approve {code}`.\n"
             f"{format_approval_deadline_line(private_timeout_s())}")
