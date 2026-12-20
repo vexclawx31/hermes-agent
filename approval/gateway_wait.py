@@ -15,6 +15,7 @@ import logging
 import threading
 import time
 import uuid
+from collections.abc import Callable
 
 from tools.context import get_interrupt_reason, is_interrupted
 from approval import context as _ctx
@@ -26,12 +27,14 @@ logger = logging.getLogger("approval.gate")
 class _ApprovalEntry:
     """One pending dangerous-command approval inside a gateway session."""
     __slots__ = ("authority", "cancelled", "card_deny_only", "data", "event", "expired", "identity", "observers",
-                 "owner", "private", "reason", "result", "settle", "text_deny_only")
+                 "owner", "private", "reason", "result", "settle", "shown_at", "text_deny_only")
 
     def __init__(self, data: dict):
         self.owner = None
         # A request that goes to one person's private chat (``take_route``).
         self.private = None
+        # Says when that message reached the person (wall clock), None until it did (``gate.note_private_shown``).
+        self.shown_at: Callable[[], float | None] = lambda: None
         # Coalescing key: a digest of what will EXECUTE (set by the waiter), not just the possibly
         # redacted text in ``data``. Kept off ``data`` like ``authority``.
         self.identity = _identity_digest(data.get("command", ""))
@@ -117,7 +120,7 @@ def _poll_event(event: threading.Event, session_key: str, *, interrupt_log: str,
     withdrawn prompt without inventing a user refusal."""
     deadline = time.monotonic() + max(_ctx._get_approval_timeout() if timeout_s is None else timeout_s, 0)
     heartbeat = activity_heartbeat("waiting for user approval")
-    with human_wait_window(session_key):
+    with human_wait_window(session_key, max_seconds=timeout_s):
         while True:
             # The poll loop below is verifiably blocked on a human answer (the user tapping approve/deny on
             # the gateway surface), bounded by the approval timeout. Record it as human-wait time so the

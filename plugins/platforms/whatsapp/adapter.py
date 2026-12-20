@@ -1253,6 +1253,8 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
             chunks = self.truncate_message(self.format_message(content), self._outgoing_chunk_limit())
             sent_message_ids: list[str] = []
             last_message_id = None
+            # Fork: the bridge may split a chunk once more. The id of every part, or None when one is not known.
+            all_message_ids: Optional[list[str]] = []
             for idx, chunk in enumerate(chunks):
                 payload: dict[str, Any] = {"chatId": chat_id, "message": chunk}
                 if reply_to and idx == 0:
@@ -1263,10 +1265,13 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
                 last_message_id = result.message_id
                 if last_message_id:
                     sent_message_ids.append(str(last_message_id))
+                named = _bridge_message_ids(result.raw_response)
+                complete = bool(named) and (result.raw_response or {}).get("parts") == len(named)
+                all_message_ids = [*all_message_ids, *named] if complete and all_message_ids is not None else None
                 if len(chunks) > 1:
                     await asyncio.sleep(0.3)  # avoid rate limiting between chunks
             return SendResult(success=True, message_id=last_message_id, continuation_message_ids=tuple(sent_message_ids[:-1]),
-                              raw_response={"message_ids": sent_message_ids})
+                              raw_response={"message_ids": sent_message_ids, "all_message_ids": all_message_ids})
         except Exception as e:
             return SendResult(success=False, error=str(e))
 
@@ -1497,6 +1502,18 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
             f" recipient={data['recipientId']}" if data.get("recipientId") else "", data.get("timestamp"),
             f" error={data['error']}" if data.get("error") else "",
         )
+        # Fork: the first delivery of each message, per one-to-one chat the report names.
+        message_id, chat = str(data.get("messageId") or ""), str(data.get("chatId") or "")
+        if (message_id and chat.endswith(("@s.whatsapp.net", "@lid")) and not data.get("error")
+                and data.get("status") in ("delivered", "read", "played")):
+            reached = self.__dict__.setdefault("_deliveries", {})
+            reached.setdefault(message_id, {}).setdefault(chat, time.time())
+            while len(reached) > 512:
+                del reached[next(iter(reached))]
+
+    def message_delivery(self, message_id: Any) -> dict[str, float]:
+        """``{chat: when}`` of the first reports that *message_id* was delivered or read in a one-to-one chat."""
+        return dict(self.__dict__.get("_deliveries", {}).get(str(message_id or "")) or {})
 
     async def _send_read_receipt(self, data: dict[str, Any]) -> None:
         key = data.get("readReceiptKey")

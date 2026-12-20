@@ -124,7 +124,9 @@ class GatewayBackgroundMixin:
 
             response = result.get("final_response", "") if result else ""
             if not response and result and result.get("error"):
-                response = t("gateway.shared.error_prefix", error=result["error"])
+                from approval import shared_chat
+                response = (shared_chat.TURN_FAILED if shared_chat.hides_step_details(source)
+                            else t("gateway.shared.error_prefix", error=result["error"]))
             # Fresh conversation, so history_offset=0: every message in the run belongs to this turn.
             if response:
                 response = repair_explicit_computer_use_media_paths(response, result.get("messages", []))

@@ -7,6 +7,8 @@ received. Throughout: no chat but the requester's own may learn what the step wa
 
 import asyncio
 import contextvars
+import json
+import re
 import threading
 import time
 from datetime import datetime
@@ -19,6 +21,7 @@ from approval import context as approval_context, gate, shared_chat
 from gateway import session_context
 from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.platforms.event import MessageEvent
+from gateway.platforms.base import SendResult
 from gateway.run_turn_runner import TurnRunner
 from gateway.session import SessionEntry, SessionSource
 
@@ -127,10 +130,15 @@ class Gateway:
         thread.start()
         return thread, results
 
-    def say(self, text, source):
-        event = MessageEvent(text=text, source=source, message_id="m")
+    def say(self, text, source, later=0.0, **fields):
+        """*later*: as if it was sent that many seconds from now. None: an ordinary message for the agent."""
+        at = time.time() + later
+        event = MessageEvent(**{"text": text, "source": source, "message_id": "m", "_received_at": at,
+                                "timestamp": datetime.fromtimestamp(at), **fields})
         if (taken := asyncio.run_coroutine_threadsafe(self.intercepted(event), self.loop).result(10)) is not None:
             return taken
+        if not text.startswith("/"):
+            return None
         handler = (self.runner._handle_approve_command if text.startswith("/approve")
                    else self.runner._handle_deny_command)
         return asyncio.run_coroutine_threadsafe(handler(event), self.loop).result(10)
@@ -140,7 +148,7 @@ class Gateway:
         """The prompts of a chat that read ``/approve`` before its handler does, in the real order."""
         key = f"k:{event.source.chat_id}"
         return (self.runner._hm_update_prompt_reply(event, key)
-                or await self.runner._hm_slash_confirm_reply(event, key))
+                or await self.runner._hm_slash_confirm_reply(event, key) or self.runner._hm_private_approval_reply(event))
 
 
 @pytest.fixture
@@ -262,14 +270,228 @@ def test_no_answer_in_time(gateway, monkeypatch):
     assert "No request" in gw.say(f"/approve {code}", ALICE_DM)
 
 
-@pytest.mark.parametrize("bare", ["/approve", "/approve all", "/approve always", "/deny", "/deny not now"])
-def test_only_the_code_answers(gateway, bare):
-    """Nobody releases a request they have not read, or one that came in after the one they meant."""
+@pytest.mark.parametrize("text, approved", [
+    ("/approve", True), ("approve", True), (" APPROVE ", True), ("/deny", False), ("deny", False), ("Deny", False)])
+def test_a_plain_answer_settles_the_only_request(gateway, text, approved):
+    """Jamal, 2026-12-20: plain approve if only one is waiting."""
+    gw = gateway(REDIRECT, [ALICE_DM])
+    thread, results = gw.turn(IN_GROUP, _guard())
+    _until(lambda: gw.adapter.to(GROUP))
+    assert ("Approved" if approved else "Refused") in gw.say(text, ALICE_DM, later=6)
+    assert _done(thread, results)["approved"] is approved
+    _nothing_leaked(gw.adapter, GROUP)
+
+
+@pytest.mark.parametrize("text", ["/approve", "approve", "/deny", "deny"])
+@pytest.mark.parametrize("how", [
+    {"later": 0}, {"later": 4}, {"later": -60},                                            # in the same moment, or before it
+    {"later": 60, "raw_message": {"timestamp": 1}}, {"later": 60, "timestamp": datetime(2026, 1, 1)},   # sent long ago, arrived now
+])
+def test_a_plain_answer_sent_before_the_request_could_be_read_settles_nothing(gateway, text, how):
     gw = gateway(REDIRECT, [ALICE_DM])
     thread, results = gw.turn(IN_GROUP, _guard())
     code = _code(_until(lambda: gw.adapter.to(ALICE))[0])
-    assert "Nothing was changed" in gw.say(bare, ALICE_DM) and not results
-    assert code not in gw.say("/approve", ALICE_DM)  # the code stands only beside the step it is for
+    _until(lambda: gw.adapter.to(GROUP))
+    told = gw.say(text, ALICE_DM, **how)
+    assert "only just been sent" in told and code in told and not results
+    gw.say(f"approve {code}", ALICE_DM)  # its code is always good, and needs no slash either
+    assert _done(thread, results)["approved"] is True
+
+
+class WhatsApp(TextAdapter):
+    """The real adapter's send and its delivery reports; only the bridge behind it is made up."""
+    def __init__(self, reply=None):
+        from plugins.platforms.whatsapp.adapter import WhatsAppAdapter
+        super().__init__()
+        real = self.real = object.__new__(WhatsAppAdapter)
+        real.platform, real._running, real._http_session = Platform.WHATSAPP, True, object()
+        real._reply_prefix = None
+        self.reply, self.posted = reply or (lambda n: {"messageIds": [f"{n}a", f"{n}b"], "messageId": f"{n}b", "parts": 2}), 0
+
+        async def post(_path, payload, *, timeout):
+            self.posted += 1
+            self.sent.append((payload["chatId"], payload["message"]))
+            data = self.reply(self.posted)
+            return SendResult(success=True, message_id=data.get("messageId"), raw_response=data)
+
+        async def available():
+            return None
+        real._post_bridge_message, real._bridge_unavailable = post, available
+        self.message_delivery = real.message_delivery
+
+    async def send(self, chat_id, content, metadata=None, **_):
+        return await self.real.send(chat_id, content, metadata=metadata)
+
+    def report(self, message_id, chat, status="delivered", **more):
+        self.real._log_delivery_status({"messageId": message_id, "chatId": chat, "status": status, **more})
+
+
+PHONE, LID = "33600000001", "998877665544"
+WA_DM = _source(f"{PHONE}@s.whatsapp.net", f"{PHONE}@s.whatsapp.net", "dm", Platform.WHATSAPP)
+WA_GROUP = _source("1203@g.us", f"{PHONE}@s.whatsapp.net", "group", Platform.WHATSAPP)
+
+
+@pytest.fixture
+def mapped(monkeypatch, tmp_path):
+    from gateway import whatsapp_identity
+    monkeypatch.setattr(whatsapp_identity, "_lid_mapping_session_dir", lambda _home=None: tmp_path)
+    (tmp_path / f"lid-mapping-{PHONE}.json").write_text(json.dumps(LID), encoding="utf-8")
+    (tmp_path / f"lid-mapping-{LID}_reverse.json").write_text(json.dumps(PHONE), encoding="utf-8")
+
+
+@pytest.mark.parametrize("text", ["/approve", "approve"])
+@pytest.mark.parametrize("chat", [f"{PHONE}@s.whatsapp.net", f"{LID}@lid"])
+def test_on_whatsapp_a_plain_answer_waits_for_the_delivery_of_every_part(gateway, mapped, text, chat):
+    gw = gateway(REDIRECT, [WA_DM], adapter=WhatsApp(), platform=Platform.WHATSAPP)
+    thread, results = gw.turn(WA_GROUP, _guard())
+    _until(lambda: gw.adapter.to(WA_GROUP.chat_id))
+
+    def refused():
+        return "only just been sent" in gw.say(text, WA_DM, later=60) and not results
+    assert refused()                                                     # accepted by the bridge, nothing more
+    for wrong in ("1203@g.us", "44700000009@s.whatsapp.net", "111@lid", "", None):
+        gw.adapter.report("1a", wrong)
+    gw.adapter.report("1a", chat, "server_ack")
+    gw.adapter.report("1a", chat, error="479")
+    gw.adapter.report("1b", chat)
+    assert refused()                                                     # the last part only
+    gw.adapter.report("1a", chat)
+    assert "only just been sent" in gw.say(text, WA_DM, later=4)         # all there, for four seconds
+    gw.say(text, WA_DM, later=60)
+    assert _done(thread, results)["approved"] is True
+
+
+@pytest.mark.parametrize("reply", [{}, {"messageId": "1a"}, {"messageIds": ["1a"], "parts": 2}, {"messageIds": [], "parts": 0},
+                                   {"messageIds": ["1a", None], "parts": 2}])
+def test_a_send_whose_parts_are_not_all_known_takes_the_code_only(gateway, mapped, reply):
+    gw = gateway(REDIRECT, [WA_DM], adapter=WhatsApp(lambda _n: reply), platform=Platform.WHATSAPP)
+    thread, results = gw.turn(WA_GROUP, _guard())
+    _until(lambda: gw.adapter.to(WA_GROUP.chat_id))
+    gw.adapter.report("1a", WA_DM.chat_id)
+    assert "Nothing was changed" in gw.say("approve", WA_DM, later=60) and not results
+    gw.say(f"approve {_code(gw.adapter.to(WA_DM.chat_id)[0])}", WA_DM)
+    assert _done(thread, results)["approved"] is True
+
+
+def test_without_delivery_reports_only_telegram_goes_by_the_time_of_the_send(gateway, mapped):
+    gw = gateway(REDIRECT, [WA_DM], platform=Platform.WHATSAPP)  # a WhatsApp adapter that cannot say
+    thread, results = gw.turn(WA_GROUP, _guard())
+    code = _code(_until(lambda: gw.adapter.to(WA_DM.chat_id))[0])
+    _until(lambda: gw.adapter.to(WA_GROUP.chat_id))
+    assert "Nothing was changed" in gw.say("approve", WA_DM, later=60) and not results
+    gw.say(f"/deny {code}", WA_DM)
+    _done(thread, results)
+
+
+def test_old_delivery_reports_are_forgotten():
+    adapter = WhatsApp()
+    for n in range(600):
+        adapter.report(f"B{n}", WA_DM.chat_id, "read")
+    assert len(adapter.real._deliveries) == 512 and adapter.message_delivery("B599") and adapter.message_delivery("B0") == {}
+
+
+@pytest.mark.parametrize("text", ["/approve", "approve", "/deny"])
+@pytest.mark.parametrize("attached", [
+    {"media_urls": ["/made/up.jpg"]}, {"message_type": "photo"}, {"message_type": "voice"},
+    {"raw_message": {"hasMedia": True}}, {"raw_message": {"mediaType": "image"}}])           # it did not load, but it was there
+def test_a_caption_is_not_an_answer(gateway, text, attached):
+    from gateway.platforms.event import MessageType
+    if "message_type" in attached:
+        attached = {"message_type": MessageType(attached["message_type"])}
+    gw = gateway(REDIRECT, [ALICE_DM])
+    thread, results = gw.turn(IN_GROUP, _guard())
+    code = _code(_until(lambda: gw.adapter.to(ALICE))[0])
+    _until(lambda: gw.adapter.to(GROUP))
+    told = gw.say(text, ALICE_DM, later=60, **attached)
+    assert (told is None if text == "approve" else "Nothing was changed" in told) and not results
+    gw.say(f"/deny {code}", ALICE_DM)
+    _done(thread, results)
+
+
+def test_no_request_slips_in_between_the_count_and_the_answer(gateway, monkeypatch):
+    """The only request is counted and settled in one step: one that arrives meanwhile waits until that is done."""
+    gw = gateway(REDIRECT, [ALICE_DM])
+    one = gw.turn(IN_GROUP, _guard())
+    _until(lambda: gw.adapter.to(GROUP))
+    resolve, seen = gate.resolve_gateway_approval, []
+
+    def slow(*args, **kwargs):
+        seen.append(gw.turn(_source(GROUP_2, ALICE), _guard(COMMAND + " #2")))
+        time.sleep(0.5)
+        seen.append(f"k:{GROUP_2}" in gate._gateway_queues)
+        return resolve(*args, **kwargs)
+    monkeypatch.setattr(gate, "resolve_gateway_approval", slow)
+    gw.say("/approve", ALICE_DM, later=60)
+    monkeypatch.setattr(gate, "resolve_gateway_approval", resolve)
+    assert _done(*one)["approved"] is True and seen[1] is False
+    code = _code(_until(lambda: gw.adapter.to(ALICE)[1:])[0])
+    assert not seen[0][1]  # the late one is still open, and needs its own answer
+    gw.say(f"/deny {code}", ALICE_DM)
+    assert _done(*seen[0])["approved"] is False
+
+
+@pytest.mark.parametrize("text", ["yes", "ok", "👍", "approve it please", "I approve", "approved", "approve all", "approve 0G0G",
+                                  "deny him", "approve.", "approve!", "deny.", "approve?", "`approve`"])
+def test_a_conversation_is_never_an_answer(gateway, text):
+    gw = gateway(REDIRECT, [ALICE_DM])
+    thread, results = gw.turn(IN_GROUP, _guard())
+    _until(lambda: gw.adapter.to(GROUP))
+    assert gw.say(text, ALICE_DM, later=60) is None and not results
+    assert gw.say("approve", ALICE_DM, later=60, media_urls=["/made/up.jpg"]) is None and not results
+    gw.say("deny", ALICE_DM, later=60)
+    _done(thread, results)
+    assert gw.say("approve", ALICE_DM, later=60) is None  # nothing waits: it goes to the agent
+
+
+@pytest.mark.parametrize("text", ["/approve", "approve", "/deny", "deny"])
+def test_a_plain_answer_is_not_enough_for_two(gateway, text):
+    """Two redirected ones, or one and the chat's own."""
+    gw = gateway({**REDIRECT, "timeout": 30}, [ALICE_DM])
+    one = gw.turn(IN_GROUP, _guard())
+    first = _code(_until(lambda: gw.adapter.to(ALICE))[0])
+    two = gw.turn(_source(GROUP_2, ALICE), _guard(COMMAND + " #2"))
+    second = _code(_until(lambda: gw.adapter.to(ALICE)[1:])[0])
+    _until(lambda: gw.adapter.to(GROUP_2))
+    told = gw.say(text, ALICE_DM, later=60)
+    assert first in told and second in told and "Nothing was changed" in told and not one[1] and not two[1]
+    gw.say(f"/approve {second}", ALICE_DM)
+    assert _done(*two)["approved"] is True
+    own = gw.turn(ALICE_DM, _guard(COMMAND + " #own"))
+    _until(lambda: gw.adapter.to(ALICE)[2:])
+    assert "Nothing was changed" in gw.say(text, ALICE_DM, later=60) and not one[1] and not own[1]
+    gw.say("/deny all", ALICE_DM)
+    assert _done(*own)["approved"] is False
+    gw.say("/deny", ALICE_DM, later=60)  # one again
+    assert _done(*one)["approved"] is False
+
+
+def test_a_plain_approve_does_not_release_what_was_not_shown_whole(gateway):
+    gw = gateway(REDIRECT, [ALICE_DM])
+    thread, results = gw.turn(IN_GROUP, _guard())
+    _until(lambda: gw.adapter.to(GROUP))
+    gate.restrict_gateway_approval_text_to_deny(f"k:{GROUP}", gate._gateway_queues[f"k:{GROUP}"][0].data["request_id"])
+    assert "can only be refused" in gw.say("approve", ALICE_DM, later=60) and not results
+    gw.say("deny", ALICE_DM, later=60)
+    assert _done(thread, results)["approved"] is False
+
+
+def test_a_plain_word_needs_the_right_to_the_command(gateway):
+    gw = gateway(REDIRECT, [ALICE_DM])
+    gw.runner._check_slash_access = lambda _source, *_commands: "not allowed"
+    thread, results = gw.turn(IN_GROUP, _guard())
+    code = _code(_until(lambda: gw.adapter.to(ALICE))[0])
+    assert gw.say("approve", ALICE_DM, later=60) is None and gw.say(f"approve {code}", ALICE_DM) is None and not results
+    gw.say(f"/deny {code}", ALICE_DM)
+    _done(thread, results)
+
+
+@pytest.mark.parametrize("form", ["/approve all", "/approve always", "/approve session", "/deny all", "/deny not now"])
+def test_no_other_form_settles_it(gateway, form):
+    gw = gateway(REDIRECT, [ALICE_DM])
+    thread, results = gw.turn(IN_GROUP, _guard())
+    code = _code(_until(lambda: gw.adapter.to(ALICE))[0])
+    _until(lambda: gw.adapter.to(GROUP))
+    assert "Nothing was changed" in (gw.say(form, ALICE_DM, later=60) or "Nothing was changed") and not results
     gw.say(f"/deny {code}", ALICE_DM)
     _done(thread, results)
 
@@ -281,12 +503,14 @@ def test_only_the_code_answers(gateway, bare):
     (BOB, _source(ALICE, BOB, "dm")),                 # right chat id, wrong person
     (ALICE, _source("7777", ALICE, "dm")),            # right person, another chat
 ])
-@pytest.mark.parametrize("text", ["/approve", "/approve all", "/approve always", "/approve {code}", "/deny", "/deny all"])
+@pytest.mark.parametrize("text", ["/approve", "/approve all", "/approve always", "/approve {code}", "/deny", "/deny all",
+                                  "approve", "deny", "approve {code}"])
 def test_nobody_else_and_nowhere_else(gateway, who, where, text):
     gw = gateway({**REDIRECT, "approvers": ["*"]}, [ALICE_DM])
     thread, results = gw.turn(IN_GROUP, _guard())
     code = _code(_until(lambda: gw.adapter.to(ALICE))[0])
-    reply = gw.say(text.format(code=code), where)
+    _until(lambda: gw.adapter.to(GROUP))
+    reply = gw.say(text.format(code=code), where, later=60)
     assert SECRET not in str(reply)
     assert len(gate._gateway_queues[f"k:{GROUP}"]) == 1 and not results
     gw.say(f"/approve {code}", ALICE_DM)
@@ -359,6 +583,30 @@ def test_two_waiting_requests_are_told_apart(gateway):
     assert _done(*two)["approved"] is True and not one[1]
     gw.say(f"/deny {first}", ALICE_DM)
     assert _done(*one)["approved"] is False
+
+
+@pytest.mark.parametrize("verb", ["approve", "deny"])
+def test_the_reply_names_the_codes_that_are_really_waiting(gateway, verb):
+    """Jamal sent a bare /approve on 2026-12-20, was told "like /approve 4F2A", and typed exactly that."""
+    bob_dm = _source(BOB, BOB, "dm")
+    gw = gateway(REDIRECT, [ALICE_DM, bob_dm])
+    nothing = gw.say(f"/{verb} 4F2A", ALICE_DM)
+    assert "No request" in nothing and f"`/{verb}" not in nothing
+    one = gw.turn(IN_GROUP, _guard())
+    first = _code(_until(lambda: gw.adapter.to(ALICE))[0])
+    wrong = "0000" if first != "0000" else "1111"
+    for unclear in (f"/{verb}", f"/{verb} {wrong}"):
+        told = gw.say(unclear, ALICE_DM)
+        assert "Nothing was changed" in told and re.findall(r"`/(\w+) (\w+)`", told) == [(verb, first)] and SECRET not in told
+    assert first not in (gw.say(f"/{verb} {wrong}", bob_dm) or "")  # somebody else is told nothing
+    two = gw.turn(_source(GROUP_2, ALICE), _guard(COMMAND + " #2"))
+    second = _code(_until(lambda: gw.adapter.to(ALICE)[1:])[0])
+    for unclear in (f"/{verb}", f"/{verb} {wrong}" if second != wrong else f"/{verb} XYZ1"):
+        assert sorted(re.findall(r"`/(\w+) (\w+)`", gw.say(unclear, ALICE_DM))) == sorted([(verb, first), (verb, second)])
+    assert not one[1] and not two[1]  # naming them released nothing
+    for code, turn in ((first, one), (second, two)):
+        gw.say(f"/{verb} {code}", ALICE_DM)
+        assert _done(*turn)["approved"] is (verb == "approve")
 
 
 ATTEMPTS = ["/approve 4F2A", "/approve 4F2A please", "/approve 4F2G", "/approve 4F2", "/approve `4f2a`", "/approve 4F2A.",
@@ -579,26 +827,6 @@ def test_an_ok_comes_with_the_order_to_keep_it_private(gateway):
     gw.say(f"/approve {_code(_until(lambda: gw.adapter.to(ALICE))[0])}", ALICE_DM)
     result = _done(thread, results)
     assert result["approved"] is True and result["description"] == shared_chat.APPROVED_NOTE
-
-
-@pytest.mark.parametrize("approvals, source, hidden", [
-    (REDIRECT, IN_GROUP, True), ({"shared_chat_mode": "deny"}, IN_GROUP, True), (REDIRECT, ALICE_DM, False),
-    ({}, IN_GROUP, False), (REDIRECT, _source("x", "u", "", Platform.LOCAL), False),
-])
-@pytest.mark.parametrize("mode", ["new", "verbose"])
-def test_step_progress_names_the_tool_only(gateway, approvals, source, hidden, mode):
-    import queue
-    gw = gateway(approvals)
-    turn = object.__new__(TurnRunner)
-    gw.adapter.supports_code_blocks = True
-    gw.adapter.format_tool_preview = lambda prepared: prepared.text
-    gw.runner._delivery_adapter_for = lambda _source: gw.adapter
-    turn._runner = gw.runner
-    turn._ctx = SimpleNamespace(source=source, progress_mode=mode, last_was_terminal_block=[False],
-                                progress_queue=queue.Queue())
-    text = turn._progress_build_message("terminal", COMMAND, {"command": COMMAND})
-    text = text if mode == "new" else turn._ctx.progress_queue.get_nowait()
-    assert ("systemctl" in text) is not hidden and "terminal" in text
 
 
 # ── Blocked as before ───────────────────────────────────────────────────────────────────────

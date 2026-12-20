@@ -573,6 +573,9 @@ class GatewayStatusCommandsMixin:
 
     async def _handle_agents_command(self, event: MessageEvent) -> str:
         """Handle /agents command - list active agents and running tasks."""
+        from approval import shared_chat
+        if shared_chat.hides_step_details(event.source):  # fork: commands and goals of every chat, the private ones too
+            return shared_chat.ASK_IN_PRIVATE
         from gateway.run import _AGENT_PENDING_SENTINEL
         from terminal_backends.process_registry import format_uptime_short, process_registry
         now = time.time()

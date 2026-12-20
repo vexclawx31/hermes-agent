@@ -346,6 +346,14 @@ def private_request(session_key: str, request_id: Optional[str]):
         return entry.private if entry is not None else None
 
 
+def note_private_shown(session_key: str, request_id: Optional[str], shown_at) -> None:
+    """*shown_at* says when the message of a redirected request reached the person, or None while that is not known."""
+    with _lock:
+        entry = _entry_for_request(session_key, request_id)
+        if entry is not None and entry.private is not None:
+            entry.shown_at = shown_at
+
+
 def pending_gateway_approval_count() -> int:
     """Unresolved gateway approvals across every session — a backend blocked on one is not idle."""
     with _lock:

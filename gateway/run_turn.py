@@ -1353,7 +1353,10 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         _timeout_mins = int(worker.agent_timeout // 60) or 1
         _iter_progress = format_iteration_progress(_iter_n, _iter_max)
         _diag_lines = [t("gateway.progress.timeout_header", minutes=_timeout_mins)]
-        if _cur_tool:
+        from approval.shared_chat import hides_step_details
+        if hides_step_details(turn_ctx.source):
+            pass  # fork: which step it was stays in the log line above
+        elif _cur_tool:
             _diag_lines.append(t(
                 "gateway.progress.timeout_stuck_tool",
                 tool=_cur_tool, seconds=f"{_secs_ago:.0f}", progress=_iter_progress))
@@ -1950,7 +1953,8 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                     _parts = []
                     if _want_iteration_detail:
                         _parts.append(format_iteration_progress(_a["api_call_count"], _a["max_iterations"]))
-                    _action = _a.get("current_tool") or _a.get("last_activity_desc")
+                    from approval.shared_chat import hides_step_details
+                    _action = None if hides_step_details(source) else _a.get("current_tool") or _a.get("last_activity_desc")
                     if _action:
                         _parts.append(str(_action))
                     if _parts:

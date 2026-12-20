@@ -110,6 +110,37 @@ class TestHumanWaitTracker:
             state.window_started = time.monotonic() - 86_400.0
             assert approval_human_wait.human_wait_seconds(SESSION) <= 300.0 + 60.0
 
+    @pytest.mark.parametrize("closed", [False, True])
+    def test_a_wait_that_names_its_own_length_counts_up_to_there(self, monkeypatch, closed):
+        """A private approval request stays open longer than approvals.timeout, and no longer than it says."""
+        monkeypatch.setattr(approval_context, "_get_approval_timeout", lambda: 60)
+        with approval_human_wait.human_wait_window(SESSION, max_seconds=600):
+            state = approval_human_wait._human_wait_states[SESSION]
+            state.window_started = time.monotonic() - 590.0
+            assert approval_human_wait.human_wait_seconds(SESSION) == pytest.approx(590.0, abs=5)
+            state.window_started = time.monotonic() - 86_400.0
+            seconds = approval_human_wait.human_wait_seconds(SESSION)
+        if closed:
+            seconds = approval_human_wait.human_wait_seconds(SESSION)
+        assert seconds == pytest.approx(660.0, abs=5)
+
+    def test_the_longer_bound_ends_with_its_window(self, monkeypatch):
+        monkeypatch.setattr(approval_context, "_get_approval_timeout", lambda: 60)
+        with approval_human_wait.human_wait_window(SESSION, max_seconds=600):
+            pass
+        before = approval_human_wait.human_wait_seconds(SESSION)
+        with approval_human_wait.human_wait_window(SESSION):
+            approval_human_wait._human_wait_states[SESSION].window_started = time.monotonic() - 86_400.0
+            assert approval_human_wait.human_wait_seconds(SESSION) - before == pytest.approx(120.0, abs=5)
+
+    def test_a_longer_wait_that_joins_an_open_window_is_counted_from_its_own_start(self, monkeypatch):
+        monkeypatch.setattr(approval_context, "_get_approval_timeout", lambda: 60)
+        with approval_human_wait.human_wait_window(SESSION, max_seconds=60):
+            state = approval_human_wait._human_wait_states[SESSION]
+            state.window_started = time.monotonic() - 100.0
+            with approval_human_wait.human_wait_window(SESSION, max_seconds=600):
+                assert state.longest_wait == pytest.approx(760.0, abs=5)
+
     def test_eviction_keeps_pending_sessions(self):
         with approval_human_wait.human_wait_window(SESSION):
             for i in range(approval_human_wait._HUMAN_WAIT_MAX_SESSIONS + 8):

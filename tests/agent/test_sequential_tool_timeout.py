@@ -347,3 +347,34 @@ def test_sequential_timeout_does_not_cut_clarify_human_wait(
     assert "timed out" not in messages[0]["content"]
     assert messages[1]["content"] == "second result"
     assert not any(event.get("error_type") == "tool_timeout" for event in terminal_events)
+
+
+@pytest.mark.parametrize("named, cut", [(8, False), (None, True)], ids=["private-request", "ordinary-wait"])
+def test_the_tool_deadline_waits_as_long_as_the_approval_request_is_open(tmp_path, monkeypatch, named, cut):
+    """On 2026-12-20 a private approval request that promised 10 minutes ended after 9: the tool deadline (7 minutes) was
+    extended by approvals.timeout only. The real wait loop runs here, with seconds for minutes."""
+    import threading
+
+    from approval import gateway_wait, human_wait
+    from approval.context import get_current_session_key
+    agent = _make_agent(tmp_path)
+    monkeypatch.setenv("HERMES_CONCURRENT_TOOL_TIMEOUT_S", "1.0")
+    monkeypatch.setattr(human_wait, "HUMAN_WAIT_MARGIN_S", 0.2)
+    monkeypatch.setattr("approval.context._get_approval_timeout", lambda: 0)
+    answered, ends = threading.Event(), []
+
+    def _dispatch(_name, _args, _task_id, *, tool_call_id, **_kwargs):
+        if named is None:  # what overstays its bound is not a person thinking any more
+            with human_wait.human_wait_window(get_current_session_key()):
+                time.sleep(2.5)
+            return "late"
+        threading.Timer(2.5, answered.set).start()
+        ends.append(gateway_wait._poll_event(answered, get_current_session_key(), interrupt_log="%s", timeout_s=named))
+        return "approved and done"
+
+    messages: list[dict] = []
+    with patch("tools.calls.handle_function_call", side_effect=_dispatch):
+        execute_tool_calls_sequential(agent, SimpleNamespace(tool_calls=[_tool_call("asks")]), messages, "task")
+    assert ("timed out" in messages[0]["content"]) is cut
+    if not cut:
+        assert ends == ["set"] and "approved and done" in messages[0]["content"]

@@ -18,11 +18,12 @@ import time
 
 
 class _HumanWaitState:
-    __slots__ = ("completed_seconds", "pending", "window_started")
+    __slots__ = ("completed_seconds", "longest_wait", "pending", "window_started")
 
     def __init__(self) -> None:
         self.pending = 0
         self.window_started: float | None = None
+        self.longest_wait = 0.0  # fork: bound of the open window when a wait in it named its own length (max_seconds)
         self.completed_seconds = 0.0
 
 
@@ -36,7 +37,7 @@ HUMAN_WAIT_MARGIN_S = 60.0
 
 
 def human_wait_ceiling() -> float:
-    """Max seconds a single window may contribute: approvals.timeout + margin.
+    """Max seconds a single window may contribute unless it named a longer wait of its own: approvals.timeout + margin.
     Every legitimate human wait self-terminates at ``approvals.timeout`` (the CLI
     prompt join and the gateway poll loop both enforce it), so a window that
     overstays this ceiling is itself wedged and must not keep extending a batch
@@ -96,7 +97,7 @@ def activity_heartbeat(label: str):
 
 
 @contextlib.contextmanager
-def human_wait_window(session_key: str | None = None):
+def human_wait_window(session_key: str | None = None, *, max_seconds: float | None = None):
     """Mark the enclosed block as time spent blocked on a human prompt. Wrap ONLY
     code that is genuinely parked waiting for a user's answer (the CLI approval
     prompt, the gateway approval poll loop). The concurrent tool batch deadline
@@ -105,15 +106,21 @@ def human_wait_window(session_key: str | None = None):
     for the same session coalesce (pending counter), so two serialized approval
     prompts don't double-count the same wall clock.
 
+    *max_seconds*: how long this wait lasts at most, when that is not ``approvals.timeout``. The caller ends it there.
+
     See #79719.
     """
+    from agent.deadline import MAX_SAFE_TIMEOUT_S
     key = _resolve_key(session_key)
+    wait_s = min(MAX_SAFE_TIMEOUT_S, max(0.0, float(max_seconds or 0)) + HUMAN_WAIT_MARGIN_S)
     now = time.monotonic()
     with _human_wait_lock:
         state = _human_wait_state(key)
         if state.pending == 0:
-            state.window_started = now
+            state.window_started, state.longest_wait = now, 0.0
         state.pending += 1
+        if max_seconds is not None:
+            state.longest_wait = max(state.longest_wait, now - state.window_started + wait_s)
     try:
         yield
     finally:
@@ -127,7 +134,7 @@ def human_wait_window(session_key: str | None = None):
                 state.pending -= 1
                 if state.pending == 0:
                     if state.window_started is not None:
-                        state.completed_seconds += _clamped_window_seconds(state.window_started, now, ceiling)
+                        state.completed_seconds += _clamped_window_seconds(state.window_started, now, max(ceiling, state.longest_wait))
                     state.window_started = None
 
 
@@ -156,5 +163,5 @@ def human_wait_seconds(session_key: str | None = None) -> float:
             return 0.0
         total = state.completed_seconds
         if state.window_started is not None:
-            total += _clamped_window_seconds(state.window_started, now, ceiling)
+            total += _clamped_window_seconds(state.window_started, now, max(ceiling, state.longest_wait))
         return total

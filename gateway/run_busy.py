@@ -1135,7 +1135,8 @@ class GatewayBusySessionMixin:
                             summary.get("api_call_count", 0), summary.get("max_iterations", 0)
                         )
                     )
-                if summary.get("current_tool"):
+                from approval.shared_chat import hides_step_details
+                if summary.get("current_tool") and not hides_step_details(event.source):
                     status_parts.append(t("gateway.busy.running_tool", tool=summary.get("current_tool")))
             except Exception:
                 pass

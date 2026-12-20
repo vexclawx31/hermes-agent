@@ -932,6 +932,9 @@ class GatewaySlashCommandsMixin(
 
     async def _handle_rollback_command(self, event: MessageEvent) -> str:
         """Handle /rollback command — list or restore filesystem checkpoints."""
+        from approval import shared_chat
+        if shared_chat.hides_step_details(event.source):  # fork: paths and file content
+            return shared_chat.ASK_IN_PRIVATE
         from agent.checkpoints.manager import format_checkpoint_list
         mgr = self._checkpoint_manager(event.source)
         if mgr is None:
@@ -973,6 +976,9 @@ class GatewaySlashCommandsMixin(
     async def _handle_diff_command(self, event: MessageEvent) -> str:
         """Handle /diff — show git changes in the working directory.  Diff body is truncated hard
         here (chat is not a pager); platform senders clamp further."""
+        from approval import shared_chat
+        if shared_chat.hides_step_details(event.source):  # fork: paths and file content
+            return shared_chat.ASK_IN_PRIVATE
         args = [a.lower() for a in event.get_command_args().strip().split()]
         stat_only = bool({"--stat", "stat"} & set(args))
         mode = "working"
@@ -1103,6 +1109,9 @@ class GatewaySlashCommandsMixin(
     async def _handle_memory_command(self, event: MessageEvent) -> str:
         """Handle /memory — review pending memory writes + toggle the approval gate. Entries are small
         enough to review inline, so the full flow works on every platform."""
+        from approval import shared_chat
+        if shared_chat.hides_step_details(event.source):  # fork: what waits to be written comes from every chat
+            return shared_chat.ASK_IN_PRIVATE
         from agent.builtin_memory_gate import COMMAND_REFUSED_NOTE, builtin_memory_command_allowed
         from hermes_cli.write_approval_commands import handle_pending_subcommand
         from approval import write_approval as wa
@@ -1121,6 +1130,9 @@ class GatewaySlashCommandsMixin(
         """Handle /skills on the gateway — pending skill-write review only (hub stays CLI-only). Gated
         by ``skills.write_approval`` but still answers when staged writes exist after the gate is off
         (never stranded). ``diff`` is truncated for chat."""
+        from approval import shared_chat
+        if shared_chat.hides_step_details(event.source):  # fork: as for /memory
+            return shared_chat.ASK_IN_PRIVATE
         from hermes_cli.write_approval_commands import handle_pending_subcommand
         from approval import write_approval as wa
         args = event.get_command_args().strip().split()
@@ -1452,7 +1464,7 @@ class GatewaySlashCommandsMixin(
         signalling the event resumes them so the command executes inline (same flow as the CLI)."""
         from approval.gate import approve_gateway_text_requests
         from approval import shared_chat
-        redirected = shared_chat.answer(event.source, event.get_command_args().split(), approve=True)
+        redirected = shared_chat.answer(event, event.get_command_args().split(), approve=True)
         if redirected is not None:
             return redirected
         # Args: "all", "all session", "all always", "session", "always" ("always" beats "session").
@@ -1483,7 +1495,7 @@ class GatewaySlashCommandsMixin(
         """
         from approval.gate import resolve_gateway_approval
         from approval import shared_chat
-        redirected = shared_chat.answer(event.source, event.get_command_args().split(), approve=False)
+        redirected = shared_chat.answer(event, event.get_command_args().split(), approve=False)
         if redirected is not None:
             return redirected
         # A leading "all" denies every pending command; the rest (or the whole arg string without

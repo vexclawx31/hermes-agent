@@ -167,5 +167,8 @@ def handle_outer_loop_error(
         else:
             _turn_exit_reason = f"error_near_max_iterations({error_msg[:80]})"
             final_response = site_copy("loop_error", detail=detail)
+        from approval import shared_chat
+        if shared_chat.step_details_hidden():  # fork: the detail is the first line of any exception
+            final_response = shared_chat.TURN_FAILED
         return _verdict("break")
     return _verdict("fallthrough")
