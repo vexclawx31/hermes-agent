@@ -7,6 +7,7 @@ received. Throughout: no chat but the requester's own may learn what the step wa
 
 import asyncio
 import contextvars
+import json
 import re
 import threading
 import time
@@ -20,6 +21,7 @@ from approval import context as approval_context, gate, shared_chat
 from gateway import session_context
 from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.platforms.event import MessageEvent
+from gateway.platforms.base import SendResult
 from gateway.run_turn_runner import TurnRunner
 from gateway.session import SessionEntry, SessionSource
 
@@ -296,54 +298,96 @@ def test_a_plain_answer_sent_before_the_request_could_be_read_settles_nothing(ga
     assert _done(thread, results)["approved"] is True
 
 
-class Receipts(TextAdapter):
-    """Like WhatsApp: the platform says later, and for each part, when a message reached the person."""
-    def __init__(self):
+class WhatsApp(TextAdapter):
+    """The real adapter's send and its delivery reports; only the bridge behind it is made up."""
+    def __init__(self, reply=None):
+        from plugins.platforms.whatsapp.adapter import WhatsAppAdapter
         super().__init__()
-        self.reached = {}
+        real = self.real = object.__new__(WhatsAppAdapter)
+        real.platform, real._running, real._http_session = Platform.WHATSAPP, True, object()
+        real._reply_prefix = None
+        self.reply, self.posted = reply or (lambda n: {"messageIds": [f"{n}a", f"{n}b"], "messageId": f"{n}b", "parts": 2}), 0
+
+        async def post(_path, payload, *, timeout):
+            self.posted += 1
+            self.sent.append((payload["chatId"], payload["message"]))
+            data = self.reply(self.posted)
+            return SendResult(success=True, message_id=data.get("messageId"), raw_response=data)
+
+        async def available():
+            return None
+        real._post_bridge_message, real._bridge_unavailable = post, available
+        self.message_delivery = real.message_delivery
 
     async def send(self, chat_id, content, metadata=None, **_):
-        result = await super().send(chat_id, content)
-        result.raw_response = {"message_ids": [f"{result.message_id}a", f"{result.message_id}b"]}
-        return result
+        return await self.real.send(chat_id, content, metadata=metadata)
 
-    def message_delivered_at(self, message_id):
-        return self.reached.get(message_id)
+    def report(self, message_id, chat, status="delivered", **more):
+        self.real._log_delivery_status({"messageId": message_id, "chatId": chat, "status": status, **more})
+
+
+PHONE, LID = "33600000001", "998877665544"
+WA_DM = _source(f"{PHONE}@s.whatsapp.net", f"{PHONE}@s.whatsapp.net", "dm", Platform.WHATSAPP)
+WA_GROUP = _source("1203@g.us", f"{PHONE}@s.whatsapp.net", "group", Platform.WHATSAPP)
+
+
+@pytest.fixture
+def mapped(monkeypatch, tmp_path):
+    from gateway import whatsapp_identity
+    monkeypatch.setattr(whatsapp_identity, "_lid_mapping_session_dir", lambda _home=None: tmp_path)
+    (tmp_path / f"lid-mapping-{PHONE}.json").write_text(json.dumps(LID), encoding="utf-8")
+    (tmp_path / f"lid-mapping-{LID}_reverse.json").write_text(json.dumps(PHONE), encoding="utf-8")
 
 
 @pytest.mark.parametrize("text", ["/approve", "approve"])
-def test_where_deliveries_are_reported_a_plain_answer_waits_for_the_report(gateway, text):
-    gw = gateway(REDIRECT, [ALICE_DM], adapter=Receipts())
-    thread, results = gw.turn(IN_GROUP, _guard())
-    _until(lambda: gw.adapter.to(GROUP))
-    now = time.time()
-    for reached in ({}, {"1a": now}, {"1a": now, "1b": now + 57}):  # sent only; one part of two; the second part only just
-        gw.adapter.reached = reached
-        assert "only just been sent" in gw.say(text, ALICE_DM, later=60) and not results
-    gw.adapter.reached = {"1a": now, "1b": now + 50}
-    gw.say(text, ALICE_DM, later=60)
+@pytest.mark.parametrize("chat", [f"{PHONE}@s.whatsapp.net", f"{LID}@lid"])
+def test_on_whatsapp_a_plain_answer_waits_for_the_delivery_of_every_part(gateway, mapped, text, chat):
+    gw = gateway(REDIRECT, [WA_DM], adapter=WhatsApp(), platform=Platform.WHATSAPP)
+    thread, results = gw.turn(WA_GROUP, _guard())
+    _until(lambda: gw.adapter.to(WA_GROUP.chat_id))
+
+    def refused():
+        return "only just been sent" in gw.say(text, WA_DM, later=60) and not results
+    assert refused()                                                     # accepted by the bridge, nothing more
+    for wrong in ("1203@g.us", "44700000009@s.whatsapp.net", "111@lid", "", None):
+        gw.adapter.report("1a", wrong)
+    gw.adapter.report("1a", chat, "server_ack")
+    gw.adapter.report("1a", chat, error="479")
+    gw.adapter.report("1b", chat)
+    assert refused()                                                     # the last part only
+    gw.adapter.report("1a", chat)
+    assert "only just been sent" in gw.say(text, WA_DM, later=4)         # all there, for four seconds
+    gw.say(text, WA_DM, later=60)
     assert _done(thread, results)["approved"] is True
 
 
-def test_whatsapp_reports_a_delivery_once_and_only_for_one_to_one_chats():
-    from plugins.platforms.whatsapp.adapter import WhatsAppAdapter
-    adapter = object.__new__(WhatsAppAdapter)
-    adapter.platform = Platform.WHATSAPP
+@pytest.mark.parametrize("reply", [{}, {"messageId": "1a"}, {"messageIds": ["1a"], "parts": 2}, {"messageIds": [], "parts": 0},
+                                   {"messageIds": ["1a", None], "parts": 2}])
+def test_a_send_whose_parts_are_not_all_known_takes_the_code_only(gateway, mapped, reply):
+    gw = gateway(REDIRECT, [WA_DM], adapter=WhatsApp(lambda _n: reply), platform=Platform.WHATSAPP)
+    thread, results = gw.turn(WA_GROUP, _guard())
+    _until(lambda: gw.adapter.to(WA_GROUP.chat_id))
+    gw.adapter.report("1a", WA_DM.chat_id)
+    assert "Nothing was changed" in gw.say("approve", WA_DM, later=60) and not results
+    gw.say(f"approve {_code(gw.adapter.to(WA_DM.chat_id)[0])}", WA_DM)
+    assert _done(thread, results)["approved"] is True
 
-    def status(message_id, value, chat="998877665544@lid", **more):
-        adapter._log_delivery_status({"messageId": message_id, "chatId": chat, "status": value, **more})
-    for value in ("server_ack", "error", None):
-        status("A", value)
-    status("A", "delivered", error="479")
-    status("A", "delivered", chat="1203@g.us")
-    assert adapter.message_delivered_at("A") is None and adapter.message_delivered_at(None) is None
-    status("A", "delivered")
-    first = adapter.message_delivered_at("A")
-    status("A", "read")
-    assert first and adapter.message_delivered_at("A") == first
+
+def test_without_delivery_reports_only_telegram_goes_by_the_time_of_the_send(gateway, mapped):
+    gw = gateway(REDIRECT, [WA_DM], platform=Platform.WHATSAPP)  # a WhatsApp adapter that cannot say
+    thread, results = gw.turn(WA_GROUP, _guard())
+    code = _code(_until(lambda: gw.adapter.to(WA_DM.chat_id))[0])
+    _until(lambda: gw.adapter.to(WA_GROUP.chat_id))
+    assert "Nothing was changed" in gw.say("approve", WA_DM, later=60) and not results
+    gw.say(f"/deny {code}", WA_DM)
+    _done(thread, results)
+
+
+def test_old_delivery_reports_are_forgotten():
+    adapter = WhatsApp()
     for n in range(600):
-        status(f"B{n}", "read")
-    assert len(adapter._delivered_at) == 512 and adapter.message_delivered_at("B599")
+        adapter.report(f"B{n}", WA_DM.chat_id, "read")
+    assert len(adapter.real._deliveries) == 512 and adapter.message_delivery("B599") and adapter.message_delivery("B0") == {}
 
 
 @pytest.mark.parametrize("text", ["/approve", "approve", "/deny"])

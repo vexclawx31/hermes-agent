@@ -56,6 +56,10 @@ class PrivateRequest:
     def is_chat(self, chat_id: Any) -> bool:
         return chat_id is not None and str(chat_id) == self.chat_id
 
+    def is_with(self, chat_id: Any) -> bool:
+        """Whether a one-to-one chat is the one with that person, under any of their proven ids."""
+        return bool(self.principals & _principals(self.platform, chat_id))
+
     def is_answer_from(self, source: Any) -> bool:
         """Whether a typed answer arrived from that person in that chat."""
         return (_platform_of(source) == self.platform and self.is_chat(getattr(source, "chat_id", None))
@@ -102,12 +106,14 @@ def private_timeout_s() -> int:
 
 
 def hides_step_details(source: Any) -> bool:
-    """Whether the chat of *source* may not read what a step does: ``deny`` and not a one-to-one chat."""
+    """Whether the chat of *source* may not read what a step does: ``deny`` and not positively a one-to-one chat. The one
+    exception is an approval request in a trusted Slack channel (``shared_chat_trusted``), which shows its step."""
     from approval import context
     platform = _platform_of(source)
-    if platform in context._NOT_A_MESSAGING_CHAT or context._get_shared_chat_approval_mode() != "deny":
+    if platform in context._NOT_A_MESSAGING_CHAT or context.is_one_to_one(
+            platform, getattr(source, "chat_type", None), getattr(source, "chat_id", None), bool(getattr(source, "shared_session", False))):
         return False
-    return str(getattr(source, "chat_type", "") or "").lower() != "dm" or bool(getattr(source, "shared_session", False))
+    return context.step_details_denied()
 
 
 def step_details_hidden() -> bool:
@@ -115,7 +121,9 @@ def step_details_hidden() -> bool:
     whose kind is not known counts as shared, and so does any error."""
     from approval import context
     try:
-        return context._in_restricted_shared_chat()
+        if context._get_session_platform().strip().lower() in context._NOT_A_MESSAGING_CHAT or context.is_one_to_one_chat():
+            return False
+        return context.step_details_denied()
     except Exception:
         logger.warning("approval: the kind of chat could not be read; step details are left out", exc_info=True)
         return True

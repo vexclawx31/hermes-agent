@@ -1140,6 +1140,7 @@ app.post('/send', async (req, res) => {
       success: true,
       messageId: messageIds[messageIds.length - 1],
       messageIds,
+      parts: chunks.length, // how many messages this text became: fewer ids than that means one is unknown
     });
   } catch (err) {
     res.status(500).json({ error: err.message });

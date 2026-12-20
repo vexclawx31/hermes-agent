@@ -287,9 +287,10 @@ def test_the_answer_of_a_bg_task_that_failed(chat):
     chat(produce, shared_chat.TURN_FAILED)
 
 
-@pytest.mark.parametrize("command", ["_handle_agents_command", "_handle_diff_command", "_handle_rollback_command"])
+@pytest.mark.parametrize("command", ["_handle_agents_command", "_handle_diff_command", "_handle_rollback_command",
+                                     "_handle_memory_command", "_handle_skills_command"])
 @pytest.mark.parametrize("source, hidden", [(SHARED[0], True), (SHARED[1], True), (("whatsapp", "dm"), False)])
-def test_commands_that_list_steps_answer_only_in_private(command, source, hidden):
+def test_commands_that_list_steps_answer_only_in_private(monkeypatch, command, source, hidden):
     from hermes_constants import get_hermes_home
     (get_hermes_home() / "config.yaml").write_text("approvals: {shared_chat_mode: deny}\n", encoding="utf-8")
     place = SessionSource(platform=Platform(source[0]), chat_id="C1", chat_type=source[1], user_id="u1", user_name="x")
@@ -300,18 +301,50 @@ def test_commands_that_list_steps_answer_only_in_private(command, source, hidden
     class Runner:
         def __getattr__(self, _name):
             raise Went
-    event = SimpleNamespace(source=place, get_command_args=lambda: "")
+    monkeypatch.setattr("approval.write_approval.write_approval_enabled", lambda _what: 1 / 0)
+    event = SimpleNamespace(source=place, get_command_args=lambda: "pending")
     coroutine = getattr(GatewayRunner, command)(Runner(), event)
     if hidden:
         assert asyncio.run(coroutine) == shared_chat.ASK_IN_PRIVATE
     else:
-        with pytest.raises(Went):  # goes on to the real list
+        with pytest.raises((Went, ZeroDivisionError)):  # goes on to the real list
             asyncio.run(coroutine)
+
+
+@pytest.mark.parametrize("platform, kind, chat_id, shared, hidden", [
+    ("slack", "dm", "D1", False, False), ("slack", "dm", "G1", False, True), ("slack", "dm", "C1", False, True), ("slack", "dm", "", False, True),
+    ("telegram", "dm", "1001", False, False), ("telegram", "dm", "1001", True, True), ("telegram", "DM", "1001", False, False),
+    ("telegram", "private", "1001", False, True), ("whatsapp", None, "1", False, True), ("local", "group", "x", False, False)])
+def test_both_checks_agree_on_every_kind_of_chat(monkeypatch, platform, kind, chat_id, shared, hidden):
+    from hermes_constants import get_hermes_home
+    (get_hermes_home() / "config.yaml").write_text("approvals: {shared_chat_mode: deny}\n", encoding="utf-8")
+    monkeypatch.setattr(session_context, "_session_context_engaged", session_context._session_context_engaged)
+    source = SessionSource(platform=Platform(platform), chat_id=chat_id, chat_type=kind, user_id="u1", shared_session=shared)
+
+    def bound():
+        session_context.set_session_vars(platform=platform, chat_id=chat_id, chat_type=kind or "", user_id="u1", session_key="k",
+                                         shared_session=shared)
+        return shared_chat.step_details_hidden()
+    assert (shared_chat.hides_step_details(source), contextvars.Context().run(bound)) == (hidden, hidden)
+
+
+@pytest.mark.parametrize("how", ["raises", "fallback"])
+def test_settings_that_cannot_be_read_bring_no_details_back(monkeypatch, how):
+    from hermes_cli.config_read_errors import FailedConfigRead
+
+    def read():
+        if how == "raises":
+            raise OSError("no")
+        return FailedConfigRead({"approvals": {"shared_chat_mode": "ask"}}, error=OSError("no"), fallback="defaults")
+    monkeypatch.setattr("hermes_cli.config.load_config_readonly", read)
+    group = SessionSource(platform=Platform.WHATSAPP, chat_id="1@g.us", chat_type="group", user_id="u1")
+    assert shared_chat.hides_step_details(group) is True
+    assert shared_chat.hides_step_details(SessionSource(platform=Platform.WHATSAPP, chat_id="1", chat_type="dm", user_id="u1")) is False
 
 
 def test_a_chat_that_cannot_be_read_counts_as_shared(monkeypatch):
     from approval import context
-    monkeypatch.setattr(context, "_in_restricted_shared_chat", lambda: 1 / 0)
+    monkeypatch.setattr(context, "_get_session_platform", lambda: 1 / 0)
     assert shared_chat.step_details_hidden() is True
 
 

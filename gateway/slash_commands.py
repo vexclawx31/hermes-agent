@@ -1109,6 +1109,9 @@ class GatewaySlashCommandsMixin(
     async def _handle_memory_command(self, event: MessageEvent) -> str:
         """Handle /memory — review pending memory writes + toggle the approval gate. Entries are small
         enough to review inline, so the full flow works on every platform."""
+        from approval import shared_chat
+        if shared_chat.hides_step_details(event.source):  # fork: what waits to be written comes from every chat
+            return shared_chat.ASK_IN_PRIVATE
         from agent.builtin_memory_gate import COMMAND_REFUSED_NOTE, builtin_memory_command_allowed
         from hermes_cli.write_approval_commands import handle_pending_subcommand
         from approval import write_approval as wa
@@ -1127,6 +1130,9 @@ class GatewaySlashCommandsMixin(
         """Handle /skills on the gateway — pending skill-write review only (hub stays CLI-only). Gated
         by ``skills.write_approval`` but still answers when staged writes exist after the gate is off
         (never stranded). ``diff`` is truncated for chat."""
+        from approval import shared_chat
+        if shared_chat.hides_step_details(event.source):  # fork: as for /memory
+            return shared_chat.ASK_IN_PRIVATE
         from hermes_cli.write_approval_commands import handle_pending_subcommand
         from approval import write_approval as wa
         args = event.get_command_args().strip().split()

@@ -56,7 +56,7 @@ def send_private_request(runner: Any, private: shared_chat.PrivateRequest, appro
             adapter.resume_typing_for_chat(ctx._status_chat_id)
         raise RuntimeError("the private approval request was not confirmed as delivered")
     result = future.result(timeout=0)
-    note_private_shown(ctx.session_key or "", request_id, _reached_at(adapter, result))
+    note_private_shown(ctx.session_key or "", request_id, _reached_at(adapter, private, result))
     message_id = getattr(result, "message_id", None) if buttons else None
     _when_it_ends(runner, private, request_id, command, description, message_id, background)
     if not getattr(runner, "_private_approval_line_sent", False):  # one line per turn, however many steps ask
@@ -66,20 +66,22 @@ def send_private_request(runner: Any, private: shared_chat.PrivateRequest, appro
                          "approval neutral line scheduling error")
 
 
-def _reached_at(adapter, result):
-    """``() -> when`` the request reached the person, for an answer without its code. An accepted send is not a delivery:
-    a platform that reports deliveries (WhatsApp, ``message_delivered_at``) must have reported every part of it. Telegram
-    reports none to a bot: there it is the time Telegram's servers had the message."""
-    reported = getattr(adapter, "message_delivered_at", None)
+def _reached_at(adapter, private: shared_chat.PrivateRequest, result):
+    """``() -> when`` the request reached the person, for an answer without its code; None while that is not certain.
+
+    An accepted send is not a delivery. WhatsApp reports deliveries (``message_delivery``): every part of the message must
+    have been reported, for the chat with this person, and a send whose parts are not all known never counts. Telegram
+    reports none to a bot: there it is the time Telegram's servers had the message. Neither proves that anybody read it."""
+    reported = getattr(adapter, "message_delivery", None)
     if reported is None:
-        at = time.time()
+        at = time.time() if private.platform == "telegram" else None
         return lambda: at
     raw = getattr(result, "raw_response", None)
-    ids = (raw.get("message_ids") if isinstance(raw, dict) else None) or [getattr(result, "message_id", None)]
+    ids = raw.get("all_message_ids") if isinstance(raw, dict) else None
 
     def when():
-        times = [reported(message_id) for message_id in ids]
-        return None if not times or None in times else max(times)
+        parts = [min((at for chat, at in reported(message_id).items() if private.is_with(chat)), default=None) for message_id in ids or ()]
+        return None if not parts or None in parts else max(parts)
     return when
 
 

@@ -338,6 +338,28 @@ def _dm_has_several_people() -> bool:
             and not _session_env("HERMES_SESSION_CHAT_ID").strip().startswith("D"))
 
 
+def step_details_denied() -> bool:
+    """Whether ``approvals.shared_chat_mode`` is ``deny``, for what a shared chat may read about a step. Settings that cannot
+    be read count as ``deny`` here: :func:`_get_shared_chat_approval_mode` then says ``ask``, which only brings back a
+    prompt, while here it would bring back the details."""
+    try:
+        from hermes_cli.config import load_config_readonly
+        from hermes_cli.config_read_errors import FailedConfigRead
+        config = load_config_readonly()
+        if isinstance(config, FailedConfigRead) and config.fallback == "defaults":
+            return True
+        return str(cfg_get(config, "approvals", "shared_chat_mode", default="ask")).lower().strip() == "deny"
+    except Exception:
+        return True
+
+
+def is_one_to_one(platform: str, chat_type: Any, chat_id: Any, shared: bool) -> bool:
+    """Whether a chat is positively one-to-one: typed ``dm``, not a session several people share, and on Slack with the id
+    of a one-to-one DM (``D...``)."""
+    return (str(chat_type or "").strip().lower() == "dm" and not shared
+            and (platform != "slack" or str(chat_id or "").strip().startswith("D")))
+
+
 def is_one_to_one_chat() -> bool:
     """Whether the bound turn's chat is positively one-to-one: typed ``dm`` and not a group DM."""
     return _session_env("HERMES_SESSION_CHAT_TYPE").strip().lower() == "dm" and not _dm_has_several_people()
