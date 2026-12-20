@@ -692,6 +692,31 @@ def test_a_request_to_another_destination_is_never_sent():
     assert asyncio.run(_go()).status_code == 401 and fake.mcp == []
 
 
+@pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+@pytest.mark.parametrize("target", ["https://elsewhere.example/mcp", MCP_URL + "/other"])
+def test_a_redirect_is_never_followed(monkeypatch, status, target):
+    from tools.mcp import transport
+    fake, seen = FakeLinear(), []
+    connection = _connection(fake)
+
+    def _server(request):
+        seen.append(str(request.url))
+        return httpx.Response(status, headers={"location": target})
+    monkeypatch.setattr(httpx, "AsyncHTTPTransport", lambda **_k: httpx.MockTransport(_server))
+    monkeypatch.setattr(transport, "_mcp_proxy_mounts", lambda *_a, **_k: None)
+
+    async def _go(auth):
+        async with transport._build_mcp_http_client(httpx, MCP_URL, headers={"X-Client": "hermes"}, timeout=5, ssl_verify=True,
+                                                    client_cert=None, oauth_auth=auth) as client:
+            return await client.post(MCP_URL, json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
+    assert asyncio.run(_go(connection.auth(httpx))).status_code == status
+    assert seen == [MCP_URL]
+    seen.clear()  # control: any other login follows redirects as before
+    with pytest.raises(httpx.TooManyRedirects):
+        asyncio.run(_go(None))
+    assert target in seen
+
+
 def test_an_operation_whose_run_ended_is_never_sent_and_not_called_uncertain():
     from tools.mcp import handlers
     fake = FakeLinear()

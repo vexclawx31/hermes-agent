@@ -628,6 +628,7 @@ def make_auth(connection: ConnectionBinding, httpx_mod: Any = None):
 
     class _ClientCredentialsAuth(httpx_mod.Auth):
         requires_request_body = True
+        follow_redirects = False  # a redirect is followed below this flow: it would carry the call elsewhere unchecked
 
         async def async_auth_flow(self, request):
             if _origin(request.url) != connection.origin:
