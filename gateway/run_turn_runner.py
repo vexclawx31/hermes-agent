@@ -601,6 +601,9 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                 deliver(message)
 
         def send(message: str) -> None:
+            from approval.shared_chat import hides_step_details
+            if hides_step_details(ctx.source):
+                return  # fork: it names the skill, the file or the memory that was changed
             if local_viewer and owner is not None:
                 # The review fork reports from its own thread while the drain may still be
                 # settling this turn. Hold the row until the authority published the turn's

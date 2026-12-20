@@ -1326,6 +1326,9 @@ class AIAgent(
 
     def _toolguard_controlled_halt_response(self, decision: ToolGuardrailDecision) -> str:
         # Shown to the user as the reply, so no decision codes; the code stays in result["guardrail"].
+        from approval import shared_chat
+        if shared_chat.step_details_hidden():  # fork: the tool is not named in a chat others read
+            return shared_chat.STOPPED_RETRYING
         return (
             f"I stopped retrying because I kept running {decision.tool_name or 'the same tool'} "
             f"{decision.count} times without making progress. The last result above shows what "

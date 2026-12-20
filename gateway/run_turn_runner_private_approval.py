@@ -6,6 +6,7 @@ raises: ``approval.gateway_wait`` then drops the request and the step is blocked
 from __future__ import annotations
 
 import logging
+import time
 from typing import Any
 
 from approval import shared_chat
@@ -15,7 +16,7 @@ logger = logging.getLogger(__name__)
 
 def send_private_request(runner: Any, private: shared_chat.PrivateRequest, approval_data: dict, *,
                          background: bool = False) -> None:
-    from approval.gate import private_request, restrict_gateway_approval_card_to_deny
+    from approval.gate import note_private_shown, private_request, restrict_gateway_approval_card_to_deny
     from gateway.run import _approval_send_outcome, _interim_metadata, _redact_approval_command
     from gateway.platforms.base_exec_approval import ea_default_reason_text, send_cannot_prove_whole
     from gateway.run_turn_runner import _renders_exec_approval_buttons
@@ -54,13 +55,32 @@ def send_private_request(runner: Any, private: shared_chat.PrivateRequest, appro
         if not background:
             adapter.resume_typing_for_chat(ctx._status_chat_id)
         raise RuntimeError("the private approval request was not confirmed as delivered")
-    message_id = getattr(future.result(timeout=0), "message_id", None) if buttons else None
+    result = future.result(timeout=0)
+    note_private_shown(ctx.session_key or "", request_id, _reached_at(adapter, result))
+    message_id = getattr(result, "message_id", None) if buttons else None
     _when_it_ends(runner, private, request_id, command, description, message_id, background)
     if not getattr(runner, "_private_approval_line_sent", False):  # one line per turn, however many steps ask
         runner._private_approval_line_sent = True
         runner._schedule(adapter.send(ctx._status_chat_id, shared_chat.NEUTRAL_LINE,
                                       metadata=_interim_metadata(ctx._status_thread_metadata)),
                          "approval neutral line scheduling error")
+
+
+def _reached_at(adapter, result):
+    """``() -> when`` the request reached the person, for an answer without its code. An accepted send is not a delivery:
+    a platform that reports deliveries (WhatsApp, ``message_delivered_at``) must have reported every part of it. Telegram
+    reports none to a bot: there it is the time Telegram's servers had the message."""
+    reported = getattr(adapter, "message_delivered_at", None)
+    if reported is None:
+        at = time.time()
+        return lambda: at
+    raw = getattr(result, "raw_response", None)
+    ids = (raw.get("message_ids") if isinstance(raw, dict) else None) or [getattr(result, "message_id", None)]
+
+    def when():
+        times = [reported(message_id) for message_id in ids]
+        return None if not times or None in times else max(times)
+    return when
 
 
 def _when_it_ends(runner, private, request_id, command: str, description: str, card_message_id, background) -> None:

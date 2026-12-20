@@ -15,6 +15,7 @@ import logging
 import threading
 import time
 import uuid
+from collections.abc import Callable
 
 from tools.context import get_interrupt_reason, is_interrupted
 from approval import context as _ctx
@@ -32,8 +33,8 @@ class _ApprovalEntry:
         self.owner = None
         # A request that goes to one person's private chat (``take_route``).
         self.private = None
-        # When that message was confirmed as delivered (wall clock); None until then.
-        self.shown_at: float | None = None
+        # Says when that message reached the person (wall clock), None until it did (``gate.note_private_shown``).
+        self.shown_at: Callable[[], float | None] = lambda: None
         # Coalescing key: a digest of what will EXECUTE (set by the waiter), not just the possibly
         # redacted text in ``data``. Kept off ``data`` like ``authority``.
         self.identity = _identity_digest(data.get("command", ""))
@@ -325,8 +326,6 @@ def _await_gateway_decision(session_key: str, notify_cb, approval_data: dict, *,
             # a request that is gone for one that belongs in the turn's chat.
             notify_cb(dict(entry.data) if entry.private is None
                       else {**entry.data, shared_chat.PRIVATE_KEY: entry.private})
-            if entry.private is not None:
-                entry.shown_at = time.time()
             approval_published()
             # Bounded delivery trace (#138133): the notifier completed without raising, which is
             # the last record the wait side has of the prompt until it settles. Correlation only —

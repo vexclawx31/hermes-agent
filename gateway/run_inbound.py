@@ -1246,7 +1246,7 @@ class GatewayInboundMixin(
         word = shared_chat.plain_word(event)
         if word is None or self._check_slash_access(event.source, "approve" if word[0] else "deny") is not None:
             return None
-        return shared_chat.answer(event.source, word[1], approve=word[0], sent=shared_chat.sent_at(event))
+        return shared_chat.answer(event, word[1], approve=word[0])
 
     async def _hm_pre_turn_intercepts(
         self, event: MessageEvent, source: SessionSource, _quick_key: str, is_internal: bool

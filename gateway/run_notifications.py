@@ -181,6 +181,12 @@ def _watch_notification_metadata(evt: dict, source) -> dict[str, Any]:
     return metadata
 
 
+def _neutral_final(exit_code) -> str:
+    """The end of a background process, for a chat that may not read what it was."""
+    from approval import shared_chat
+    return shared_chat.BACKGROUND_DONE if exit_code in {0, None} else shared_chat.BACKGROUND_FAILED
+
+
 class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotificationOwnershipMixin, GatewayRestartNoticeMixin):
     """Process/completion/update notifications, media delivery and async-delegation delivery for GatewayRunner."""
 
@@ -1757,10 +1763,15 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         adapter = self._resolve_injection_adapter(platform_name, source)
         return session_key in (getattr(adapter, "_active_sessions", None) or {})
 
-    async def _send_watcher_message(self, platform_name: str, chat_id, thread_id, message_text: str, watcher: dict) -> None:
+    async def _send_watcher_message(self, platform_name: str, chat_id, thread_id, message_text: str, watcher: dict, *,
+                                    neutral: str = "") -> None:
+        """*neutral* is sent instead to a chat that may not read what a step does."""
         from gateway.run import _non_conversational_metadata
         source = await asyncio.to_thread(self._build_process_event_source, watcher)
         adapter = self._resolve_injection_adapter(platform_name, source)
+        from approval import shared_chat
+        if shared_chat.hides_step_details(source):  # fork: the notice names the command and its output
+            message_text = neutral or shared_chat.BACKGROUND_NEWS
         if adapter and chat_id:
             with _log_suppressed(logging.ERROR, "Watcher delivery error: %s"):
                 send_meta = {"thread_id": thread_id} if thread_id else None
@@ -1945,7 +1956,8 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
                             notify_mode == "error" and session.exit_code not in {0, None}
                         )):
                             message_text = self._format_process_final_message(session_id, session, "concise")
-                            await self._send_watcher_message(platform_name, chat_id, thread_id, message_text, watcher)
+                            await self._send_watcher_message(platform_name, chat_id, thread_id, message_text, watcher,
+                                                             neutral=_neutral_final(session.exit_code))
                         break
                     # A refusal may clear (adapter reconnecting, store draining), so retry with backoff
                     # for a few minutes, then fall through to the plain notice instead of dropping it.
@@ -1988,13 +2000,16 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
                     from gateway.warning_notifications import present_notification
                     # Non-zero exit is the automatic diagnostic; a clean completion is the requested result.
                     await present_notification(
-                        lambda: self._send_watcher_message(platform_name, chat_id, thread_id, message_text, watcher),
+                        lambda: self._send_watcher_message(platform_name, chat_id, thread_id, message_text, watcher,
+                                                           neutral=_neutral_final(session.exit_code)),
                         platform=platform_name, diagnostic=session.exit_code not in {0, None})
                 break
             elif has_new_output and notify_mode == "all" and not agent_notify:
+                from approval.shared_chat import BACKGROUND_RUNNING
                 # New output — deliver a status update (only in "all" mode; agent_notify watchers
                 # only care about completion).
                 await self._send_watcher_message(
                     platform_name, chat_id, thread_id, self._format_process_running_message(session), watcher,
+                    neutral=BACKGROUND_RUNNING,
                 )
         logger.debug("Process watcher ended%s: %s", " (silent)" if silent else "", session_id)

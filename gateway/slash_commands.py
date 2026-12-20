@@ -932,6 +932,9 @@ class GatewaySlashCommandsMixin(
 
     async def _handle_rollback_command(self, event: MessageEvent) -> str:
         """Handle /rollback command — list or restore filesystem checkpoints."""
+        from approval import shared_chat
+        if shared_chat.hides_step_details(event.source):  # fork: paths and file content
+            return shared_chat.ASK_IN_PRIVATE
         from agent.checkpoints.manager import format_checkpoint_list
         mgr = self._checkpoint_manager(event.source)
         if mgr is None:
@@ -973,6 +976,9 @@ class GatewaySlashCommandsMixin(
     async def _handle_diff_command(self, event: MessageEvent) -> str:
         """Handle /diff — show git changes in the working directory.  Diff body is truncated hard
         here (chat is not a pager); platform senders clamp further."""
+        from approval import shared_chat
+        if shared_chat.hides_step_details(event.source):  # fork: paths and file content
+            return shared_chat.ASK_IN_PRIVATE
         args = [a.lower() for a in event.get_command_args().strip().split()]
         stat_only = bool({"--stat", "stat"} & set(args))
         mode = "working"
@@ -1452,8 +1458,7 @@ class GatewaySlashCommandsMixin(
         signalling the event resumes them so the command executes inline (same flow as the CLI)."""
         from approval.gate import approve_gateway_text_requests
         from approval import shared_chat
-        redirected = shared_chat.answer(event.source, event.get_command_args().split(), approve=True,
-                                        sent=shared_chat.sent_at(event))
+        redirected = shared_chat.answer(event, event.get_command_args().split(), approve=True)
         if redirected is not None:
             return redirected
         # Args: "all", "all session", "all always", "session", "always" ("always" beats "session").
@@ -1484,8 +1489,7 @@ class GatewaySlashCommandsMixin(
         """
         from approval.gate import resolve_gateway_approval
         from approval import shared_chat
-        redirected = shared_chat.answer(event.source, event.get_command_args().split(), approve=False,
-                                        sent=shared_chat.sent_at(event))
+        redirected = shared_chat.answer(event, event.get_command_args().split(), approve=False)
         if redirected is not None:
             return redirected
         # A leading "all" denies every pending command; the rest (or the whole arg string without

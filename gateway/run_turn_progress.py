@@ -281,6 +281,9 @@ class GatewayTurnProgressMixin:
                     kwargs.get("goal"), status, error=kwargs.get("summary") or preview,
                     duration_seconds=kwargs.get("duration_seconds"), failure_reason=kwargs.get("failure_reason"),
                 )
+                from approval import shared_chat
+                if shared_chat.hides_step_details(ctx.source):  # fork: it names the goal and the child's error
+                    line = shared_chat.HELPER_FAILED
                 render_notification(
                     lambda: self._schedule(self._runner._deliver_platform_notice(ctx.source, line), "subagent failure notice scheduling error"),
                     platform=ctx.source.platform, user_config=ctx.user_config)
@@ -297,6 +300,9 @@ class GatewayTurnProgressMixin:
         try:
             if event_type == "tool.started" and tool_name and ctx._run_still_current():
                 from agent.display import build_status_phrase
+                from approval.shared_chat import hides_step_details
+                if hides_step_details(ctx.source):  # fork: the platform's own "is thinking" line stays
+                    return
                 adapter.set_status_text(ctx.source.chat_id, build_status_phrase(tool_name, args if ctx._live_status_mode == "full" else None))
             elif event_type == "tool.completed":
                 # Between tools the model is genuinely "thinking" again — revert to the static default.
@@ -358,7 +364,7 @@ class GatewayTurnProgressMixin:
         from approval.shared_chat import hides_step_details
         emoji = get_tool_emoji(tool_name, default="⚙️")
         if hides_step_details(ctx.source):  # where a request may not be posted, neither may the step it is about
-            preview = args = None
+            return None
         try:
             adapter = self._runner._delivery_adapter_for(ctx.source)
         except Exception:
@@ -1049,6 +1055,9 @@ class GatewayTurnProgressMixin:
 
     def _native_card_gate(self) -> bool:
         ctx = self._ctx
+        from approval.shared_chat import hides_step_details
+        if hides_step_details(ctx.source):  # fork: a card names the tool and its arguments
+            return False
         return (bool(ctx.progress_queue) and ctx._run_still_current() and not self._agent_interrupted()
                 and not self._skip_discord_voice_consult_text_progress())
 

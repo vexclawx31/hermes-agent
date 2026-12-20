@@ -110,6 +110,29 @@ def hides_step_details(source: Any) -> bool:
     return str(getattr(source, "chat_type", "") or "").lower() != "dm" or bool(getattr(source, "shared_session", False))
 
 
+def step_details_hidden() -> bool:
+    """:func:`hides_step_details` for the turn bound to this thread, for text the agent itself adds to an answer. A chat
+    whose kind is not known counts as shared, and so does any error."""
+    from approval import context
+    try:
+        return context._in_restricted_shared_chat()
+    except Exception:
+        logger.warning("approval: the kind of chat could not be read; step details are left out", exc_info=True)
+        return True
+
+
+# What Hermes' own notices say instead, in a chat where a step's tool, command, path and error stay out. Fixed wording: the
+# details are in the agent's own context and in the log.
+FILE_CHANGE_FAILED = "⚠️ A file change in this turn did not go through."
+BACKGROUND_DONE, BACKGROUND_FAILED = "✅ A background task has finished.", "❌ A background task did not succeed."
+BACKGROUND_RUNNING, BACKGROUND_NEWS = "⏳ A background task is still running.", "There is news from a background task."
+HELPER_FAILED = "⚠️ A helper task did not succeed."
+STOPPED_RETRYING = ("I stopped because a step kept failing. Tell me how you'd like to go on, or ask me in a one-to-one chat "
+                    "for the details.")
+TURN_FAILED = "Something went wrong on my side, and I could not finish this. Please try again, or ask me in a one-to-one chat."
+ASK_IN_PRIVATE = "I only show this in a one-to-one chat with me."
+
+
 def _runner() -> Any:
     from gateway.run import _gateway_runner_ref
     return _gateway_runner_ref()
@@ -191,12 +214,12 @@ def pending_for(source: Any) -> list[tuple[str, str, Optional[float]]]:
     in this chat."""
     from approval import gate
     with gate._lock:
-        return [(key, str(entry.data.get("request_id")), entry.shown_at) for key, queue in gate._gateway_queues.items()
+        return [(key, str(entry.data.get("request_id")), entry.shown_at()) for key, queue in gate._gateway_queues.items()
                 for entry in queue if entry.private is not None and entry.private.is_answer_from(source)]
 
 
 # A plain answer counts from this long after the message was delivered: one sent before, or in the same moment, was not
-# about it (Jamal, 2026-12-20: plain approve if only one is waiting).
+# about it (Jamal, 2026-12-20: plain approve if only one is waiting). It does not prove that anybody read the message.
 _PLAIN_ANSWER_AFTER_S = 5.0
 
 
@@ -209,13 +232,20 @@ def sent_at(event: Any) -> float:
     return min((float(t) for t in said if isinstance(t, (int, float)) and not isinstance(t, bool) and t > 0), default=0.0)
 
 
+def is_plain_text(event: Any) -> bool:
+    """A typed message with nothing attached. The caption of a photo is about the photo, also when it did not load."""
+    from gateway.platforms.event import MessageType
+    raw = getattr(event, "raw_message", None)
+    return (getattr(event, "message_type", None) in (MessageType.TEXT, MessageType.COMMAND) and not getattr(event, "media_urls", None)
+            and not (isinstance(raw, dict) and (raw.get("hasMedia") or raw.get("mediaType"))))
+
+
 def plain_word(event: Any) -> Optional[tuple[bool, list[str]]]:
-    """``(approve, words after it)`` when the whole message is ``approve`` or ``deny``, with or without a code that is
+    """``(approve, words after it)`` when the whole message is ``approve`` or ``deny``, alone or with a code that is
     waiting, typed without the slash, and a redirected request waits for this person here. Else None: ordinary text.
-    Only these two words: a "yes" in a conversation is not an answer to this."""
-    text = str(getattr(event, "text", "") or "")
-    words = text.strip().rstrip(".!").split()
-    if (not words or len(words) > 2 or words[0].lower() not in ("approve", "deny") or getattr(event, "media_urls", None)
+    Only exactly these words: a "yes" in a conversation is not an answer to this."""
+    words = str(getattr(event, "text", "") or "").split()
+    if (not words or len(words) > 2 or words[0].lower() not in ("approve", "deny") or not is_plain_text(event)
             or not _redirects(event.source)):
         return None
     waiting = {code_of(request_id) for _, request_id, _ in pending_for(event.source)}
@@ -264,31 +294,38 @@ def _whats_waiting(codes: Iterable[str], verb: str) -> str:
             + ", ".join(f"`/{verb} {code}`" for code in codes) + ".")
 
 
-def answer(source: Any, words: list[str], approve: bool, sent: float = 0.0) -> Optional[str]:
-    """Handle ``/approve`` or ``/deny``, sent at *sent*. ``None`` when it is not about a redirected request: the normal
-    handling goes on. A code names its request. Without one, the answer is for the only request waiting in this chat, of
-    either kind, and only if its message had been there for a few seconds: nobody releases one they have not seen, or one
-    that came in after the one they meant. Anything unclear settles nothing, here or in the normal handling."""
+def answer(event: Any, words: list[str], approve: bool) -> Optional[str]:
+    """Handle ``/approve`` or ``/deny``. ``None`` when it is not about a redirected request: the normal handling goes on.
+    A code names its request. Without one, the answer is for the only request waiting in this chat, of either kind, and
+    only if its message had been there for a few seconds (``_PLAIN_ANSWER_AFTER_S``), so it is not taken for one that came
+    in after the one they meant. Anything unclear settles nothing, here or in the normal handling."""
     from approval import gate
+    source = event.source
     if not _redirects(source):
         return None
+    own_key = _session_key_for(source)
+    with gate._lock:  # what is waiting, whether it is the only one, and the answer: one step, so no request slips in between
+        return _answer(event, own_key, words, approve)
+
+
+def _answer(event: Any, own_key: str, words: list[str], approve: bool) -> Optional[str]:
+    from approval import gate
+    source = event.source
     waiting = {code_of(request_id): (session_key, request_id, shown) for session_key, request_id, shown in pending_for(source)}
     verb = "approve" if approve else "deny"
     word = words[0].strip("`").upper() if words else ""
-    own = gate.has_blocking_approval(_session_key_for(source))
-    if not words and len(waiting) == 1 and not own:
+    own = gate.has_blocking_approval(own_key)
+    if not words and len(waiting) == 1 and not own and is_plain_text(event):
         ((word, (_, _, shown)),) = waiting.items()
-        if shown is None or sent < shown + _PLAIN_ANSWER_AFTER_S:
-            return f"That request came in only just now. Nothing was changed. {_whats_waiting(waiting, verb)}"
+        if shown is None or sent_at(event) < shown + _PLAIN_ANSWER_AFTER_S:
+            return f"That request has only just been sent to you. Nothing was changed. {_whats_waiting(waiting, verb)}"
         words = [word]
     if word in waiting and (len(words) == 1 or not approve):
         session_key, request_id, _ = waiting[word]
         count = gate.resolve_gateway_approval(session_key, "once" if approve else "deny", request_id=request_id,
                                               private_actor=getattr(source, "user_id", None))
         if not count:
-            if request_id in [pending for _, pending, _ in pending_for(source)]:
-                return f"The request could not be shown in full, so it can only be refused: `/deny {word}`. Nothing was changed."
-            return EXPIRED_LINE
+            return f"The request could not be shown in full, so it can only be refused: `/deny {word}`. Nothing was changed."
         logger.info("redirected approval answered: %s (request_id=%s)", verb, request_id)
         return ("✅ Approved, this one time. I'll carry on in the group." if approve
                 else "🚫 Refused. The step was not run.")

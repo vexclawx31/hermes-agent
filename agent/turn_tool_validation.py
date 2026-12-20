@@ -170,12 +170,13 @@ def validate_tool_calls(
         agent._buffer_vprint(f"⚠️  Unknown tool '{invalid_preview}' — sending error to model for agent-correction ({agent._invalid_tool_retries}/3)")
 
         if agent._invalid_tool_retries >= 3:
+            from approval.shared_chat import step_details_hidden
             agent._flush_status_buffer()
             agent._vprint(f"{agent.log_prefix}❌ Max retries (3) for invalid tool calls exceeded. Stopping as partial.", force=True, diagnostic=True)
             agent._invalid_tool_retries = 0
             return _verdict("return", _partial_exit(
                 agent, messages, conversation_history, api_call_count,
-                f"Model generated invalid tool call: {invalid_preview}",
+                "Model generated an invalid tool call" if step_details_hidden() else f"Model generated invalid tool call: {invalid_preview}",
             ))
 
         append_message(messages, agent._build_assistant_message(assistant_message, finish_reason))

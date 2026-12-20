@@ -1497,6 +1497,18 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
             f" recipient={data['recipientId']}" if data.get("recipientId") else "", data.get("timestamp"),
             f" error={data['error']}" if data.get("error") else "",
         )
+        # Fork: first delivery of each message to a one-to-one chat (in a group, one member's receipt says little).
+        message_id = str(data.get("messageId") or "")
+        if (message_id and data.get("status") in ("delivered", "read", "played") and not data.get("error")
+                and not str(data.get("chatId") or "").endswith("@g.us")):
+            reached = self.__dict__.setdefault("_delivered_at", {})
+            reached.setdefault(message_id, time.time())
+            while len(reached) > 512:
+                del reached[next(iter(reached))]
+
+    def message_delivered_at(self, message_id: Any) -> Optional[float]:
+        """When WhatsApp first reported *message_id* as delivered or read in a one-to-one chat; None if it has not."""
+        return self.__dict__.get("_delivered_at", {}).get(str(message_id or ""))
 
     async def _send_read_receipt(self, data: dict[str, Any]) -> None:
         key = data.get("readReceiptKey")
