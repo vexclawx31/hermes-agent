@@ -68,7 +68,8 @@ def approval_timed_out_notice(window: str) -> str:
 def approval_timeout_seconds() -> int:
     """The configured ``approvals.timeout`` (default 300s); module attribute so tests can pin it."""
     from approval.context import _get_approval_timeout
-    return _get_approval_timeout()
+    from approval.shared_chat import shown_window_s
+    return shown_window_s() or _get_approval_timeout()
 
 
 def format_approval_window(seconds: int) -> str:

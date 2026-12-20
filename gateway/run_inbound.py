@@ -347,6 +347,9 @@ class GatewayInboundMixin(
             return None
         if self._hm_update_reply_refused(event):
             return None  # another member's message in a shared chat: an ordinary message, not the answer
+        from approval.shared_chat import not_for_another_prompt
+        if not_for_another_prompt(event):
+            return None  # about a redirected approval request, never a yes to the update
         # Accept /approve and /deny as shorthand for yes/no
         cmd = event.get_command()
         _recognized_cmd = None
@@ -529,6 +532,9 @@ class GatewayInboundMixin(
         _pending_confirm = _slash_confirm_mod.get_pending(_quick_key)
         if not _pending_confirm:
             return None
+        from approval.shared_chat import not_for_another_prompt
+        if not_for_another_prompt(event):
+            return None  # about a redirected approval request, never a yes to this prompt
         # A burst received before /new or /reset can flush after the prompt opens.
         if _pending_confirm["command"] == "new" and event._received_at < _pending_confirm["created_at"]:
             return None

@@ -1451,6 +1451,10 @@ class GatewaySlashCommandsMixin(
         """Handle /approve — unblock waiting agent thread(s). They block inside approval/gate.py;
         signalling the event resumes them so the command executes inline (same flow as the CLI)."""
         from approval.gate import approve_gateway_text_requests
+        from approval import shared_chat
+        redirected = shared_chat.answer(event.source, event.get_command_args().split(), approve=True)
+        if redirected is not None:
+            return redirected
         # Args: "all", "all session", "all always", "session", "always" ("always" beats "session").
         args = event.get_command_args().strip().lower().split()
         session_key, stale, request_ids = self._blocking_approval_or_stale(
@@ -1478,6 +1482,10 @@ class GatewaySlashCommandsMixin(
         the agent so it can adapt instead of only hearing "denied". Ported from qwibitai/nanoclaw#2832.
         """
         from approval.gate import resolve_gateway_approval
+        from approval import shared_chat
+        redirected = shared_chat.answer(event.source, event.get_command_args().split(), approve=False)
+        if redirected is not None:
+            return redirected
         # A leading "all" denies every pending command; the rest (or the whole arg string without
         # "all") is the optional deny reason relayed to the agent, capped to a sane one-liner.
         raw_args = event.get_command_args().strip()

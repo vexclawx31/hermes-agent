@@ -343,7 +343,7 @@ def is_one_to_one_chat() -> bool:
     return _session_env("HERMES_SESSION_CHAT_TYPE").strip().lower() == "dm" and not _dm_has_several_people()
 
 
-def _is_shared_chat_approval_context() -> bool:
+def _in_restricted_shared_chat() -> bool:
     """True when ``approvals.shared_chat_mode`` is ``deny`` and the turn comes from a messaging chat that is
     not positively a one-to-one chat: a group, a channel, a thread, or a messaging turn whose chat type is
     missing (missing metadata is not proof of a private audience).
@@ -359,6 +359,15 @@ def _is_shared_chat_approval_context() -> bool:
     if is_one_to_one_chat():
         return False
     return _get_shared_chat_approval_mode() == "deny"
+
+
+def _is_shared_chat_approval_context() -> bool:
+    """True when the bound turn is in such a chat and :func:`approval.shared_chat.route` finds no place its
+    request may go: the step is blocked at once."""
+    if not _in_restricted_shared_chat():
+        return False
+    from approval.shared_chat import route
+    return route().kind == "block"
 
 
 def _is_gateway_approval_context() -> bool:

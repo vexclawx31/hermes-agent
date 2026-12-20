@@ -152,12 +152,17 @@ def unregister_gateway_notify(session_key: str) -> None:
 def resolve_gateway_approval(session_key: str, choice: str,
                              resolve_all: bool = False,
                              reason: Optional[str] = None,
-                             request_id: Optional[str] = None) -> int:
+                             request_id: Optional[str] = None,
+                             private_actor: Any = None) -> int:
     """Unblock waiting agent thread(s) from the gateway's /approve or /deny handler.
 
     *resolve_all* resolves every pending approval (``/approve all``); otherwise the oldest
     (FIFO) or the one matching *request_id*. *reason* is the ``/deny <reason>`` free text,
     relayed to the agent in the BLOCKED message. Returns the number resolved.
+
+    A request sent to one person's private chat (``entry.private``, approval.shared_chat) is answered one at
+    a time, by its *request_id*, ``once`` or ``deny``, with that person as *private_actor*. Every other
+    selection passes over it, whoever calls.
     """
     # Canonicalize where the answer is stored, not only in ``grant``: coalesced followers
     # (``choice == "once"`` covers only the leader) and the protected-write and elicitation
@@ -171,13 +176,20 @@ def resolve_gateway_approval(session_key: str, choice: str,
             entry = _entry_for_request(session_key, request_id)
             if entry is None:
                 return 0
+            if entry.private is not None and (
+                    choice not in ("once", "deny") or not entry.private.is_actor(private_actor)
+                    or (choice == "once" and (entry.card_deny_only or entry.text_deny_only))):
+                return 0  # also: nobody approves a command that was not shown to them whole
             queue.remove(entry)
             targets = [entry]
-        elif resolve_all:
-            targets = list(queue)
-            queue.clear()
         else:
-            targets = [queue.pop(0)]
+            targets = [e for e in queue if e.private is None]
+            if not resolve_all:
+                targets = targets[:1]
+            if not targets:
+                return 0
+            for entry in targets:
+                queue.remove(entry)
         if not queue:
             _gateway_queues.pop(session_key, None)
         # Popping the entry and committing its outcome are ONE critical section: the waiter's
@@ -230,7 +242,7 @@ def approve_gateway_text_requests(session_key: str, choice: str, request_ids: li
 
 def resolve_gateway_approval_card(session_key: str, choice: str, request_id: Optional[str], *,
                                   actor_id: Any = None, admin_ids: Any = (), extra: Any = None,
-                                  admitted: bool = True) -> int:
+                                  admitted: bool = True, private_chat: Any = None) -> int:
     """Resolve the approval a native button card was rendered for.
 
     Only the card's own request can resolve: a card whose request already settled (timed out, answered
@@ -250,6 +262,10 @@ def resolve_gateway_approval_card(session_key: str, choice: str, request_id: Opt
         target = _entry_for_request(session_key, request_id)
         if target is not None and choice != "deny" and target.card_deny_only:
             return 0
+        if target is not None and target.private is not None:
+            if not target.private.is_chat(private_chat):
+                return 0
+            return resolve_gateway_approval(session_key, choice, request_id=request_id, private_actor=actor_id)
         if target is not None and actor_id is not None:
             from gateway.approval_actor import may_answer
             from gateway.approval_actor import approval_commands
@@ -277,9 +293,10 @@ def withdraw_gateway_approval(session_key: str, request_id: str, cause: str) -> 
 
 
 def list_gateway_approvals(session_key: str) -> list[dict]:
-    """Return replay-safe snapshots of unresolved approvals for one session."""
+    """Return replay-safe snapshots of unresolved approvals for one session. Without those sent to someone's
+    private chat: an attached client can neither show nor answer them."""
     with _lock:
-        return [dict(entry.data) for entry in _gateway_queues.get(session_key, [])]
+        return [dict(entry.data) for entry in _gateway_queues.get(session_key, []) if entry.private is None]
 
 
 def list_gateway_approval_authority(session_key: str) -> list[dict]:
@@ -316,9 +333,17 @@ def ack_gateway_approval(session_key: str, request_id: str) -> bool:
 
 
 def has_blocking_approval(session_key: str) -> bool:
-    """Check if a session has one or more blocking gateway approvals waiting."""
+    """Check if a session has one or more blocking gateway approvals waiting that this chat can answer (a
+    request sent to someone's private chat is answered there)."""
     with _lock:
-        return bool(_gateway_queues.get(session_key))
+        return any(entry.private is None for entry in _gateway_queues.get(session_key) or [])
+
+
+def private_request(session_key: str, request_id: Optional[str]):
+    """The person and chat a pending request was redirected to (``approval.shared_chat.PrivateRequest``), or None."""
+    with _lock:
+        entry = _entry_for_request(session_key, request_id)
+        return entry.private if entry is not None else None
 
 
 def pending_gateway_approval_count() -> int:
@@ -333,10 +358,7 @@ def get_pending_gateway_approval(session_key: str) -> dict | None:
     if not session_key:
         return None
     with _lock:
-        queue = _gateway_queues.get(session_key)
-        if not queue:
-            return None
-        return dict(queue[0].data)
+        return next((dict(entry.data) for entry in _gateway_queues.get(session_key) or [] if entry.private is None), None)
 
 
 def approve_session(session_key: str, pattern_key: str):
@@ -1112,6 +1134,7 @@ def _ask_human(spec: _GateSpec, *, command: str, description: str,
     (#141346). The human answer then covers this one command; session/always are not offered.
     """
     from agent.redact import redact_approval_display
+    from approval import shared_chat
 
     smart_denied = False
     # Fork: a human-required (red-tier) key is manual-only too (see DEFAULT_HUMAN_REQUIRED).
@@ -1165,7 +1188,8 @@ def _ask_human(spec: _GateSpec, *, command: str, description: str,
             return _user_approved(session_key, description)
         return _approved()
 
-    if spec.transport:
+    restricted = approval_context._in_restricted_shared_chat()
+    if spec.transport and not restricted:  # a transport knows neither the private chat nor who may answer
         attempt = _present_with_selected_transport(
             command=command, description=description, pattern_key=pattern_key, pattern_keys=pattern_keys,
             session_key=session_key, allow_session=not one_shot, allow_permanent=allow_permanent,
@@ -1200,6 +1224,13 @@ def _ask_human(spec: _GateSpec, *, command: str, description: str,
             if smart_denied:
                 data["smart_denied"] = True
             decision = _await_gateway_decision(session_key, notify_cb, data, surface="gateway", identity=command)
+            if decision.get("shared_chat") and decision["choice"] != "once":
+                # Asked privately (or no longer askable): nothing about the step or the answer reaches this chat.
+                return _blocked(approval_context.SHARED_CHAT_BLOCK if decision.get("notify_failed")
+                                else shared_chat.NOT_APPROVED, pattern_key=pattern_key,
+                                description=approval_context.SHARED_CHAT_DESCRIPTION)
+            if decision.get("shared_chat"):
+                description = shared_chat.APPROVED_NOTE  # what the tool result tells the model about the OK
             if decision.get("notify_failed"):
                 return _denied(spec.notify_failed, pattern_key=pattern_key,
                                description=description, outcome="notify_failed", noun=spec.noun)
@@ -1223,6 +1254,9 @@ def _ask_human(spec: _GateSpec, *, command: str, description: str,
                             timeout_addendum="", deny_reason=deny_reason)
             return grant(choice)
 
+        if restricted:  # nobody to carry it to the private chat: the same fixed wording as without a route
+            return _blocked(approval_context.SHARED_CHAT_BLOCK, pattern_key=pattern_key,
+                            description=approval_context.SHARED_CHAT_DESCRIPTION)
         # No gateway callback (cron, batch, or ask-mode leaked into an interactive CLI, historically via `import
         # gateway.run`): paint the local panel when possible instead of a pending_approval that makes the agent look
         # "auto-blocked".

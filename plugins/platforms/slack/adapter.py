@@ -3612,6 +3612,26 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             logger.error("[Slack] Failed to fetch chat info for %s: %s", chat_id, e, exc_info=True)
             return {"name": chat_id, "type": "unknown"}
 
+    async def unshared_channel_team(self, channel_id: str) -> str:
+        """The workspace of a channel Slack says, right now, is not shared outside it; "" for anything else,
+        including a missing field (``approvals.shared_chat_trusted``)."""
+        team_id = str(self._channel_team.get(channel_id) or "")
+        if not self._app or not channel_id or not team_id:
+            return ""
+        payload = _slack_response_payload(
+            await self._get_client(channel_id, team_id=team_id).conversations_info(channel=channel_id))
+        channel = payload.get("channel") if payload.get("ok") is True else None
+        if not isinstance(channel, dict) or channel.get("id") != channel_id:
+            return ""
+        if any(channel.get(flag) is not False for flag in (
+                "is_shared", "is_ext_shared", "is_org_shared", "is_pending_ext_shared")):
+            return ""
+        if any(channel.get(pending) for pending in ("pending_shared", "pending_connected_team_ids")):
+            return ""
+        teams = {str(team) for key in ("shared_team_ids", "connected_team_ids", "internal_team_ids")
+                 for team in channel.get(key) or []} | {str(channel.get("context_team_id") or team_id)}
+        return team_id if teams == {team_id} else ""
+
     # ----- Internal handlers -----
 
     @staticmethod

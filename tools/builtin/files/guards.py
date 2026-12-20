@@ -324,11 +324,16 @@ def _request_protected_instruction_approval(reasons: list[str], task_id: str = "
             "allow_permanent": False,
             "allow_session": False}
         decision = _await_gateway_decision(session_key, notify_cb, approval_data, surface="gateway")
+        if decision.get("shared_chat") and decision.get("choice") != "once":
+            from approval.shared_chat import NOT_APPROVED
+            return _approval_context.SHARED_CHAT_BLOCK if decision.get("notify_failed") else NOT_APPROVED
         if decision.get("notify_failed"):
             return blocked.format(why="requires approval but the approval request could not be delivered.")
         if decision.get("cancelled"):
             return blocked.format(why=f"approval was withdrawn before the user answered ({decision['cancelled']}).")
         choice, timed = decision.get("choice"), not decision.get("resolved")
+    elif _approval_context._in_restricted_shared_chat():
+        return _approval_context.SHARED_CHAT_BLOCK  # nobody to carry it to the private chat
     else:
         # CLI surface: per-thread approval callback (prompt_toolkit panel).
         try:

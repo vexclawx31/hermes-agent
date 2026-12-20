@@ -4391,7 +4391,9 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
             return
         from gateway.approval_actor import approval_refusal, refusal_text
         request_id = self._approval_request_ids.get(approval_id)
-        if requester := approval_refusal(session_key, getattr(query.from_user, "id", ""), extra=self.config.extra, request_id=request_id, choice=choice):
+        private_chat = cb.get("chat_id") if str(cb.get("chat_type") or "").lower().rpartition(".")[2] == "private" else None
+        if requester := approval_refusal(session_key, getattr(query.from_user, "id", ""), extra=self.config.extra, request_id=request_id,
+                                         choice=choice, private_chat=private_chat):
             await answer_callback(query, refusal_text(requester)[:_TOAST_LIMIT], show_alert=True)
             return
         if not self._approval_state.pop(approval_id, None):  # a concurrent tap claimed it first
@@ -4402,7 +4404,8 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         try:  # resolve FIRST, render after: a tap after the wait timed out (count == 0) is not "Approved" (#63501)
             from approval.gate import resolve_gateway_approval_card
             count = resolve_gateway_approval_card(session_key, choice, request_id,
-                                                  actor_id=getattr(query.from_user, "id", ""), extra=self.config.extra)
+                                                  actor_id=getattr(query.from_user, "id", ""), extra=self.config.extra,
+                                                  private_chat=private_chat)
             logger.info("Telegram button resolved %d approval(s) for session %s (choice=%s, user=%s)", count, session_key, choice, getattr(query.from_user, "id", None))
         except Exception as exc:
             logger.error("Failed to resolve gateway approval from Telegram button: %s", exc)
