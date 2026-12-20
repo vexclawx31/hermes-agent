@@ -290,9 +290,10 @@ def withdraw_gateway_approval(session_key: str, request_id: str, cause: str) -> 
 
 
 def list_gateway_approvals(session_key: str) -> list[dict]:
-    """Return replay-safe snapshots of unresolved approvals for one session."""
+    """Return replay-safe snapshots of unresolved approvals for one session. Without those sent to someone's
+    private chat: an attached client can neither show nor answer them."""
     with _lock:
-        return [dict(entry.data) for entry in _gateway_queues.get(session_key, [])]
+        return [dict(entry.data) for entry in _gateway_queues.get(session_key, []) if entry.private is None]
 
 
 def list_gateway_approval_authority(session_key: str) -> list[dict]:
@@ -1187,7 +1188,8 @@ def _ask_human(spec: _GateSpec, *, command: str, description: str,
             return _user_approved(session_key, description)
         return _approved()
 
-    if spec.transport:
+    restricted = approval_context._in_restricted_shared_chat()
+    if spec.transport and not restricted:  # a transport knows neither the private chat nor who may answer
         attempt = _present_with_selected_transport(
             command=command, description=description, pattern_key=pattern_key, pattern_keys=pattern_keys,
             session_key=session_key, allow_session=not one_shot, allow_permanent=allow_permanent,
@@ -1227,6 +1229,8 @@ def _ask_human(spec: _GateSpec, *, command: str, description: str,
                 return _blocked(approval_context.SHARED_CHAT_BLOCK if decision.get("notify_failed")
                                 else shared_chat.NOT_APPROVED, pattern_key=pattern_key,
                                 description=approval_context.SHARED_CHAT_DESCRIPTION)
+            if decision.get("shared_chat"):
+                description = shared_chat.APPROVED_NOTE  # what the tool result tells the model about the OK
             if decision.get("notify_failed"):
                 return _denied(spec.notify_failed, pattern_key=pattern_key,
                                description=description, outcome="notify_failed", noun=spec.noun)
@@ -1250,6 +1254,9 @@ def _ask_human(spec: _GateSpec, *, command: str, description: str,
                             timeout_addendum="", deny_reason=deny_reason)
             return grant(choice)
 
+        if restricted:  # nobody to carry it to the private chat: the same fixed wording as without a route
+            return _blocked(approval_context.SHARED_CHAT_BLOCK, pattern_key=pattern_key,
+                            description=approval_context.SHARED_CHAT_DESCRIPTION)
         # No gateway callback (cron, batch, or ask-mode leaked into an interactive CLI, historically via `import
         # gateway.run`): paint the local panel when possible instead of a pending_approval that makes the agent look
         # "auto-blocked".

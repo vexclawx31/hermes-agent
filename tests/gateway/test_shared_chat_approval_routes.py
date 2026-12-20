@@ -85,7 +85,7 @@ class Gateway:
         runner.adapters = {platform: self.adapter}
         runner._running_agents, runner._background_tasks = {}, set()
         self.admitted = lambda _source: True
-        runner._is_user_authorized = lambda source: self.admitted(source)
+        runner._is_user_authorized_for_source = lambda source: self.admitted(source)
         runner._peek_session_state = lambda _key: None
         self.entries = [_entry(source) for source in sources]
         runner.session_store = SimpleNamespace(list_sessions=lambda: list(self.entries))
@@ -103,13 +103,13 @@ class Gateway:
         self.thread.join(5)
         self.loop.close()
 
-    def turn(self, source, work, actor=None):
+    def turn(self, source, work, actor=None, owner=None):
         """Run *work* as the agent thread of a turn from *source*. Returns ``(thread, results)``."""
         key, results = f"k:{source.chat_id}", []
         turn = object.__new__(TurnRunner)
         turn._ctx = SimpleNamespace(session_key=key, source=source, _status_adapter=self.adapter,
                                     _status_chat_id=source.chat_id, _status_thread_metadata=None)
-        turn._runner, turn._approval_owner = self.runner, None
+        turn._runner, turn._approval_owner = self.runner, owner
         turn._schedule = lambda coro, _label: asyncio.run_coroutine_threadsafe(coro, self.loop)
         turn._close_native_stream_boundary = lambda _why: None
 
@@ -129,9 +129,18 @@ class Gateway:
 
     def say(self, text, source):
         event = MessageEvent(text=text, source=source, message_id="m")
+        if (taken := asyncio.run_coroutine_threadsafe(self.intercepted(event), self.loop).result(10)) is not None:
+            return taken
         handler = (self.runner._handle_approve_command if text.startswith("/approve")
                    else self.runner._handle_deny_command)
         return asyncio.run_coroutine_threadsafe(handler(event), self.loop).result(10)
+
+
+    async def intercepted(self, event):
+        """The prompts of a chat that read ``/approve`` before its handler does, in the real order."""
+        key = f"k:{event.source.chat_id}"
+        return (self.runner._hm_update_prompt_reply(event, key)
+                or await self.runner._hm_slash_confirm_reply(event, key))
 
 
 @pytest.fixture
@@ -156,6 +165,23 @@ def gateway(monkeypatch):
 
 def _guard(command=COMMAND):
     return lambda: gate.check_all_command_guards(command, "local")
+
+
+def _side_by_side(*works):
+    """The steps of one turn that run at the same time, each in its own thread with the turn's context."""
+    def run():
+        results = [None] * len(works)
+
+        def one(at, work):
+            results[at] = work()
+        threads = [threading.Thread(target=contextvars.copy_context().run, args=(one, at, work), daemon=True)
+                   for at, work in enumerate(works)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(8)
+        return results
+    return run
 
 
 def _until(check, seconds=8):
@@ -204,7 +230,7 @@ def test_the_request_goes_to_the_requester_and_their_ok_runs_the_step(gateway):
     _until(lambda: ("resume", GROUP) in gw.adapter.typing)
 
 
-@pytest.mark.parametrize("text", ["/approve", "/approve {code}", "/approve `{low}`"])
+@pytest.mark.parametrize("text", ["/approve {code}", "/approve `{low}`"])
 def test_ways_to_say_yes(gateway, text):
     gw = gateway(REDIRECT, [ALICE_DM])
     thread, results = gw.turn(IN_GROUP, _guard())
@@ -234,6 +260,18 @@ def test_no_answer_in_time(gateway, monkeypatch):
     _until(lambda: shared_chat.EXPIRED_LINE in gw.adapter.to(ALICE))
     assert gw.adapter.to(GROUP) == [shared_chat.NEUTRAL_LINE]
     assert "No request" in gw.say(f"/approve {code}", ALICE_DM)
+
+
+@pytest.mark.parametrize("bare", ["/approve", "/approve all", "/approve always", "/deny", "/deny not now"])
+def test_only_the_code_answers(gateway, bare):
+    """Nobody releases a request they have not read, or one that came in after the one they meant."""
+    gw = gateway(REDIRECT, [ALICE_DM])
+    thread, results = gw.turn(IN_GROUP, _guard())
+    code = _code(_until(lambda: gw.adapter.to(ALICE))[0])
+    assert "Nothing was changed" in gw.say(bare, ALICE_DM) and not results
+    assert code not in gw.say("/approve", ALICE_DM)  # the code stands only beside the step it is for
+    gw.say(f"/deny {code}", ALICE_DM)
+    _done(thread, results)
 
 
 @pytest.mark.parametrize("who, where", [
@@ -291,15 +329,14 @@ def test_the_lowest_level_passes_over_it(gateway, call, choice):
     _done(thread, results)
 
 
-def test_two_waiting_requests_need_the_code(gateway):
+def test_two_waiting_requests_are_told_apart(gateway):
     gw = gateway(REDIRECT, [ALICE_DM])
     one = gw.turn(IN_GROUP, _guard())
     first = _code(_until(lambda: gw.adapter.to(ALICE))[0])
     two = gw.turn(_source(GROUP_2, ALICE), _guard(COMMAND + " #2"))
     second = _code(_until(lambda: gw.adapter.to(ALICE)[1:])[0])
     assert first != second
-    for unclear in ("/approve", "/approve all", "/approve FFFF" if "FFFF" not in (first, second) else "/approve EEEE",
-                    f"/approve {first} {second}", f"/approve {first} always", "/deny"):
+    for unclear in (f"/approve {first} {second}", f"/approve {first} always", f"/approve {first[:3]}"):
         assert "Nothing was changed" in gw.say(unclear, ALICE_DM)
     assert not one[1] and not two[1]
     gw.say(f"/approve {second}", ALICE_DM)
@@ -308,31 +345,74 @@ def test_two_waiting_requests_need_the_code(gateway):
     assert _done(*one)["approved"] is False
 
 
-def test_the_private_chats_own_request_and_a_redirected_one_stay_apart(gateway):
+ATTEMPTS = ["/approve 4F2A", "/approve 4F2A please", "/approve 4F2G", "/approve 4F2", "/approve `4f2a`", "/approve 4F2A.",
+            "/approve it", "/deny 4F2A", "/deny 4F2A no thanks", "/deny 4F2G"]
+
+
+@pytest.mark.parametrize("attempt", ATTEMPTS)
+@pytest.mark.parametrize("both", [False, True])
+def test_an_attempt_at_a_code_never_settles_the_chats_own_request(gateway, attempt, both):
     gw = gateway({**REDIRECT, "timeout": 30}, [ALICE_DM])
     own = gw.turn(ALICE_DM, _guard(COMMAND + " #own"))
     _until(lambda: gw.adapter.to(ALICE))
+    away = gw.turn(IN_GROUP, _guard()) if both else None
+    if both:
+        code = _code(_until(lambda: gw.adapter.to(ALICE)[1:])[0])
+        if code in attempt.upper():
+            pytest.skip("the made-up code happened to be the real one")
+    assert "Nothing was changed" in gw.say(attempt, ALICE_DM)
+    assert not own[1] and (not both or not away[1])
+    if both:
+        assert "Nothing was changed" in gw.say("/approve", ALICE_DM)  # it could mean either
+        gw.say(f"/approve {code}", ALICE_DM)
+        assert _done(*away)["approved"] is True and not own[1]
+    gw.say("/approve", ALICE_DM)
+    assert _done(*own)["approved"] is True
+
+
+def test_the_chats_own_answers_never_touch_a_redirected_request(gateway):
+    gw = gateway({**REDIRECT, "timeout": 30}, [ALICE_DM])
     away = gw.turn(IN_GROUP, _guard())
-    code = _code(_until(lambda: gw.adapter.to(ALICE)[1:])[0])
-    assert "Nothing was changed" in gw.say("/approve", ALICE_DM)  # it could mean either
-    wrong = "AAAA" if code != "AAAA" else "BBBB"
-    assert "Nothing was changed" in gw.say(f"/approve {wrong}", ALICE_DM)
-    assert not own[1] and not away[1]
+    code = _code(_until(lambda: gw.adapter.to(ALICE))[0])
+    own = gw.turn(ALICE_DM, _guard(COMMAND + " #own"))
+    _until(lambda: gw.adapter.to(ALICE)[1:])
     gw.say("/approve all", ALICE_DM)
     assert _done(*own)["approved"] is True and not away[1]
+    own = gw.turn(ALICE_DM, _guard(COMMAND + " #own2"))
+    _until(lambda: gw.adapter.to(ALICE)[2:])
+    gw.say("/deny because I said so", ALICE_DM)
+    assert _done(*own)["approved"] is False and not away[1]
     gw.say(f"/approve {code}", ALICE_DM)
     assert _done(*away)["approved"] is True
 
 
-def test_a_late_code_never_releases_the_chats_own_request(gateway):
-    gw = gateway({**REDIRECT, "timeout": 30}, [ALICE_DM])
+@pytest.mark.parametrize("approvals", [{}, {"shared_chat_mode": "deny"}, {"shared_chat_mode": "ask"}])
+@pytest.mark.parametrize("text, approved", [("/approve 1234", True), ("/deny dead", False), ("/deny 2024", False)])
+def test_without_redirects_answers_are_read_as_ever(gateway, approvals, text, approved):
+    gw = gateway({**approvals, "timeout": 30}, [ALICE_DM])
     own = gw.turn(ALICE_DM, _guard())
     _until(lambda: gw.adapter.to(ALICE))
-    for late in ("/approve 4F2A", "/deny 4F2A"):
-        assert "Nothing was changed" in gw.say(late, ALICE_DM)
-    assert not own[1]
-    gw.say("/approve", ALICE_DM)
-    assert _done(*own)["approved"] is True
+    gw.say(text, ALICE_DM)
+    assert _done(*own)["approved"] is approved
+
+
+def test_an_open_confirmation_or_update_prompt_does_not_take_the_code(gateway):
+    from approval import slash_confirm
+    gw = gateway(REDIRECT, [ALICE_DM])
+    ran = []
+
+    async def confirmed(choice):
+        ran.append(choice)
+        return "done"
+    slash_confirm.register(f"k:{ALICE}", "c1", "/reload mcp", confirmed)
+    state = SimpleNamespace(persistent=SimpleNamespace(update_prompt_pending=True, approvals=None))
+    gw.runner._peek_session_state = lambda key: state if key == f"k:{ALICE}" else None
+    gw.runner._hm_write_update_response = lambda text: ran.append(text)
+    thread, results = gw.turn(IN_GROUP, _guard())
+    code = _code(_until(lambda: gw.adapter.to(ALICE))[0])
+    gw.say(f"/approve {code}", ALICE_DM)
+    assert _done(thread, results)["approved"] is True and ran == []
+    slash_confirm.clear(f"k:{ALICE}")
 
 
 def test_another_chat_goes_on_while_a_group_waits(gateway):
@@ -347,14 +427,135 @@ def test_another_chat_goes_on_while_a_group_waits(gateway):
 
 def test_identical_parallel_steps_ask_once_at_a_time_and_never_leak(gateway):
     gw = gateway(REDIRECT, [ALICE_DM])
-    one, two = gw.turn(IN_GROUP, _guard()), gw.turn(IN_GROUP, _guard())
+    thread, results = gw.turn(IN_GROUP, _side_by_side(_guard(), _guard()))
     code = _code(_until(lambda: gw.adapter.to(ALICE))[0])
     time.sleep(0.3)
     assert len(gw.adapter.to(ALICE)) == 1
     gw.say(f"/deny {code}", ALICE_DM)
-    for result in (_done(*one), _done(*two)):
+    for result in _done(thread, results, 12):
         assert result["approved"] is False and SECRET not in repr(result)
     _nothing_leaked(gw.adapter, GROUP)
+
+
+@pytest.mark.parametrize("still_admitted", [True, False])
+def test_each_further_prompt_takes_the_route_that_holds_then(gateway, still_admitted):
+    """Two identical steps wait, the first gets its OK for one run; the second asks anew, if it still may."""
+    gw = gateway(REDIRECT, [ALICE_DM])
+    thread, results = gw.turn(IN_GROUP, _side_by_side(_guard(), _guard()))
+    first = _code(_until(lambda: gw.adapter.to(ALICE))[0])
+    time.sleep(0.2)
+    gw.admitted = lambda _source: still_admitted
+    gw.say(f"/approve {first}", ALICE_DM)
+    if still_admitted:
+        second = _code(_until(lambda: gw.adapter.to(ALICE)[1:])[0])
+        assert second != first
+        gw.say(f"/deny {second}", ALICE_DM)
+    outcomes = _done(thread, results, 12)
+    assert sorted(o["approved"] for o in outcomes) == [False, True]
+    if not still_admitted:
+        assert len(gw.adapter.to(ALICE)) == 1 and not gate._gateway_queues
+    _nothing_leaked(gw.adapter, GROUP)
+
+
+@pytest.mark.parametrize("gone", ["cleared", "answered"])
+def test_a_request_that_is_gone_before_it_is_sent_reaches_nobody(gateway, monkeypatch, gone):
+    """The hooks of a slow plugin run between queueing and sending: whatever happens there, the group gets nothing."""
+    gw = gateway(REDIRECT, [ALICE_DM])
+    key = f"k:{GROUP}"
+
+    def hook(name, **_):
+        if name == "pre_approval_request" and (queue := gate._gateway_queues.get(key)):
+            if gone == "cleared":
+                gate.clear_session(key)
+            else:
+                assert "Nothing was changed" in gw.say("/approve", ALICE_DM)
+                gate.resolve_gateway_approval(key, "deny", request_id=queue[0].data["request_id"], private_actor=ALICE)
+    monkeypatch.setattr(approval_context, "_fire_approval_hook", hook)
+    result = _done(*gw.turn(IN_GROUP, _guard()))
+    assert result["approved"] is False and SECRET not in repr(result) and gw.adapter.sent == []
+
+
+def test_a_configured_transport_never_sees_it(gateway, monkeypatch):
+    gw = gateway(REDIRECT, [ALICE_DM])
+    monkeypatch.setattr(gate, "_present_with_selected_transport", lambda **_: pytest.fail("the transport was asked"))
+    thread, results = gw.turn(IN_GROUP, _guard())
+    gw.say(f"/deny {_code(_until(lambda: gw.adapter.to(ALICE))[0])}", ALICE_DM)
+    _done(thread, results)
+
+
+@pytest.mark.parametrize("work", ["command", "write"])
+def test_without_a_notifier_the_wording_is_the_fixed_one(gateway, work):
+    gw = gateway(REDIRECT, [ALICE_DM])
+
+    def ask():
+        gate.unregister_gateway_notify(f"k:{GROUP}")
+        return _guard()()["message"] if work == "command" else _ask_protected_write()
+    assert _done(*gw.turn(IN_GROUP, ask)) == approval_context.SHARED_CHAT_BLOCK and gw.adapter.sent == []
+
+
+def test_attached_viewers_are_not_shown_it(gateway):
+    gw = gateway(REDIRECT, [ALICE_DM])
+    shown = []
+    authority = SimpleNamespace(check_approval_generation=lambda *_: None,
+                                register_approval=lambda *a, **k: shown.append(a))
+    thread, results = gw.turn(IN_GROUP, _guard(), owner=(authority, "s", 1))
+    _until(lambda: gw.adapter.to(ALICE))
+    assert gate._gateway_queues[f"k:{GROUP}"] and gate.list_gateway_approvals(f"k:{GROUP}") == []
+    gw.say(f"/deny {_code(_until(lambda: gw.adapter.to(ALICE))[0])}", ALICE_DM)
+    _done(thread, results)
+    assert shown == []
+
+
+def test_a_background_childs_request_leaves_the_groups_typing_alone(gateway, monkeypatch):
+    gw = gateway(REDIRECT, [ALICE_DM])
+    real = TurnRunner._render_approval_sync
+    monkeypatch.setattr(TurnRunner, "_approval_notify_sync", lambda self, data: real(self, data, background=True))
+    thread, results = gw.turn(IN_GROUP, _guard())
+    gw.say(f"/deny {_code(_until(lambda: gw.adapter.to(ALICE))[0])}", ALICE_DM)
+    _done(thread, results)
+    assert gw.adapter.typing == []
+
+
+def test_typing_comes_back_when_the_answer_beats_the_receipt(gateway):
+    class Slow(TextAdapter):
+        async def send(self, chat_id, content, metadata=None, **_):
+            result = await super().send(chat_id, content, metadata)
+            if chat_id == ALICE:
+                await asyncio.sleep(0.5)
+            return result
+    gw = gateway(REDIRECT, [ALICE_DM], adapter=Slow())
+    thread, results = gw.turn(IN_GROUP, _guard())
+    gw.say(f"/deny {_code(_until(lambda: gw.adapter.to(ALICE))[0])}", ALICE_DM)
+    _done(thread, results)
+    _until(lambda: gw.adapter.typing and gw.adapter.typing[-1] == ("resume", GROUP))
+
+
+def test_an_ok_comes_with_the_order_to_keep_it_private(gateway):
+    gw = gateway(REDIRECT, [ALICE_DM])
+    thread, results = gw.turn(IN_GROUP, _guard())
+    gw.say(f"/approve {_code(_until(lambda: gw.adapter.to(ALICE))[0])}", ALICE_DM)
+    result = _done(thread, results)
+    assert result["approved"] is True and result["description"] == shared_chat.APPROVED_NOTE
+
+
+@pytest.mark.parametrize("approvals, source, hidden", [
+    (REDIRECT, IN_GROUP, True), ({"shared_chat_mode": "deny"}, IN_GROUP, True), (REDIRECT, ALICE_DM, False),
+    ({}, IN_GROUP, False), (REDIRECT, _source("x", "u", "", Platform.LOCAL), False),
+])
+@pytest.mark.parametrize("mode", ["new", "verbose"])
+def test_step_progress_names_the_tool_only(gateway, approvals, source, hidden, mode):
+    import queue
+    gw = gateway(approvals)
+    turn = object.__new__(TurnRunner)
+    gw.adapter.supports_code_blocks = True
+    gw.adapter.format_tool_preview = lambda prepared: prepared.text
+    gw.runner._delivery_adapter_for = lambda _source: gw.adapter
+    turn._runner = gw.runner
+    turn._ctx = SimpleNamespace(source=source, progress_mode=mode, last_was_terminal_block=[False],
+                                progress_queue=queue.Queue())
+    text = turn._progress_build_message("terminal", COMMAND, {"command": COMMAND})
+    text = text if mode == "new" else turn._ctx.progress_queue.get_nowait()
+    assert ("systemctl" in text) is not hidden and "terminal" in text
 
 
 # ── Blocked as before ───────────────────────────────────────────────────────────────────────

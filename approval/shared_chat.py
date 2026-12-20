@@ -31,6 +31,10 @@ NOT_APPROVED = (
     "(refused, or no answer in time). Nothing was run or written. Do NOT show, quote or describe the command, script, "
     "file content or their answer in this chat, and do not try the same thing another way. Say in plain words that "
     "the step was not approved.")
+APPROVED_NOTE = (
+    "asked privately; in this shared chat, do not mention the command, the script, why it needed an OK or who gave it, "
+    "and give only the result the person asked for here")
+PRIVATE_KEY = "_private_request"  # in the data handed to the turn's notifier; never in what clients replay
 _SLACK_CHECK_TIMEOUT_S = 8
 _DEFAULT_PRIVATE_TIMEOUT_S = 600
 _MIN_PRIVATE_TIMEOUT_S, _MAX_PRIVATE_TIMEOUT_S = 30, 3600
@@ -92,6 +96,15 @@ def private_timeout_s() -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         return _DEFAULT_PRIVATE_TIMEOUT_S
     return max(_MIN_PRIVATE_TIMEOUT_S, min(value, _MAX_PRIVATE_TIMEOUT_S))
+
+
+def hides_step_details(source: Any) -> bool:
+    """Whether the chat of *source* may not read what a step does: ``deny`` and not a one-to-one chat."""
+    from approval import context
+    platform = _platform_of(source)
+    if platform in context._NOT_A_MESSAGING_CHAT or context._get_shared_chat_approval_mode() != "deny":
+        return False
+    return str(getattr(source, "chat_type", "") or "").lower() != "dm" or bool(getattr(source, "shared_session", False))
 
 
 def _runner() -> Any:
@@ -159,7 +172,7 @@ def _private_chat_of(platform: str, actor: str) -> Optional[PrivateRequest]:
         # The chat id names the other side on both platforms: the sender and the chat must be the actor.
         if not (wanted & _principals(platform, origin.user_id)) or not (wanted & _principals(platform, origin.chat_id)):
             continue
-        if runner._is_user_authorized(origin):
+        if runner._is_user_authorized_for_source(origin):
             return PrivateRequest(platform, str(origin.chat_id), actor, wanted)
     return None
 
@@ -178,38 +191,55 @@ def pending_for(source: Any) -> list[tuple[str, str]]:
                 for entry in queue if entry.private is not None and entry.private.is_answer_from(source)]
 
 
-_CODE = re.compile(r"[0-9A-F]{4}")
 _OWN_WORDS = frozenset({"all", "session", "always"})  # what ``/approve`` takes for a chat's own requests
+
+
+def _redirects(source: Any) -> bool:
+    """Whether a redirected request could wait in this chat at all; else its answers are handled as ever."""
+    return (_settings().get("shared_chat_redirect") == "private" and _platform_of(source) in _REDIRECT_PLATFORMS)
+
+
+def _looks_like_a_code(word: str) -> bool:
+    """A code, or an attempt at one: four hex characters, or something short with a digit in it."""
+    word = word.strip("`'\".,!()")
+    return bool(re.fullmatch(r"[0-9a-fA-F]{4}", word) or (len(word) <= 6 and any(c.isdigit() for c in word)))
+
+
+def names_a_code(event: Any) -> bool:
+    """Whether this is ``/approve`` or ``/deny`` with a code: then no other open prompt of the chat may take it."""
+    if event.get_command() not in ("approve", "deny") or not _redirects(event.source):
+        return False
+    words = event.get_command_args().split()
+    return bool(words) and _looks_like_a_code(words[0])
 
 
 def answer(source: Any, words: list[str], approve: bool) -> Optional[str]:
     """Handle ``/approve`` or ``/deny``. ``None`` when it is not about a redirected request: the normal handling
-    goes on. An answer that names a code settles that request or nothing, in any chat; an unclear one nothing."""
+    goes on. A redirected request is answered by its code only, so nobody releases one they have not read, or one
+    that came in after the one they meant. Anything unclear settles nothing, here or in the normal handling."""
     from approval import gate
-    waiting = pending_for(source)
+    if not _redirects(source):
+        return None
+    waiting = {code_of(request_id): (session_key, request_id) for session_key, request_id in pending_for(source)}
     verb = "approve" if approve else "deny"
     word = words[0].strip("`").upper() if words else ""
-    codes = [code_of(request_id) for _, request_id in waiting]
-    if not waiting:
-        # A late or mistyped code must not fall through to another request waiting in this chat.
-        return f"No request `{word}` is waiting here. Nothing was changed." if _CODE.fullmatch(word) and len(words) == 1 else None
-    usage = "Waiting for your answer: " + ", ".join(f"`/{verb} {code}`" for code in codes) + ". Nothing was changed."
+    if word in waiting and (len(words) == 1 or not approve):
+        session_key, request_id = waiting[word]
+        count = gate.resolve_gateway_approval(session_key, "once" if approve else "deny", request_id=request_id,
+                                              private_actor=getattr(source, "user_id", None))
+        if not count:
+            return EXPIRED_LINE
+        logger.info("redirected approval answered: %s (request_id=%s)", verb, request_id)
+        return ("✅ Approved, this one time. I'll carry on in the group." if approve
+                else "🚫 Refused. The step was not run.")
     own = gate.has_blocking_approval(_session_key_for(source))
-    if word in codes and (len(words) == 1 or not approve):
-        chosen = waiting[codes.index(word)]
-    elif not words and not own and len(waiting) == 1:  # a bare answer must have exactly one possible meaning
-        chosen = waiting[0]
-    elif own and words and (not _CODE.fullmatch(word) if not approve else {w.lower() for w in words} <= _OWN_WORDS):
-        return None  # about a request of this chat itself: never touches a redirected one
-    else:
-        return usage
-    session_key, request_id = chosen
-    count = gate.resolve_gateway_approval(session_key, "once" if approve else "deny", request_id=request_id,
-                                          private_actor=getattr(source, "user_id", None))
-    if not count:
-        return EXPIRED_LINE
-    logger.info("redirected approval answered: %s (request_id=%s)", verb, request_id)
-    return "✅ Approved, this one time. I'll carry on in the group." if approve else "🚫 Refused. The step was not run."
+    if words and _looks_like_a_code(words[0]):
+        return f"No request with that code is waiting here. Nothing was changed. Use `/{verb}` with the code from the message."
+    if approve and own and not {w.lower() for w in words} <= _OWN_WORDS:
+        return "I don't understand that answer. Nothing was changed."
+    if waiting and (not own or not words):  # a bare answer could mean either
+        return f"Please use the code from the message, like `/{verb} 4F2A`. Nothing was changed."
+    return None
 
 
 def _session_key_for(source: Any) -> str:

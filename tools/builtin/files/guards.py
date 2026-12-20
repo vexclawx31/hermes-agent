@@ -332,6 +332,8 @@ def _request_protected_instruction_approval(reasons: list[str], task_id: str = "
         if decision.get("cancelled"):
             return blocked.format(why=f"approval was withdrawn before the user answered ({decision['cancelled']}).")
         choice, timed = decision.get("choice"), not decision.get("resolved")
+    elif _approval_context._in_restricted_shared_chat():
+        return _approval_context.SHARED_CHAT_BLOCK  # nobody to carry it to the private chat
     else:
         # CLI surface: per-thread approval callback (prompt_toolkit panel).
         try:

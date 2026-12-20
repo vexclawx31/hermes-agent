@@ -13,13 +13,17 @@ from approval import shared_chat
 logger = logging.getLogger(__name__)
 
 
-def send_private_request(runner: Any, private: shared_chat.PrivateRequest, approval_data: dict) -> None:
+def send_private_request(runner: Any, private: shared_chat.PrivateRequest, approval_data: dict, *,
+                         background: bool = False) -> None:
+    from approval.gate import private_request
     from gateway.run import _approval_send_outcome, _interim_metadata, _redact_approval_command
     from gateway.platforms.base_exec_approval import ea_default_reason_text, send_cannot_prove_whole
     from gateway.run_turn_runner import _renders_exec_approval_buttons
 
     ctx, request_id = runner._ctx, approval_data.get("request_id")
     adapter = ctx._status_adapter
+    if private_request(ctx.session_key or "", request_id) != private:
+        raise RuntimeError("the approval request is no longer waiting")
     if shared_chat._platform_of(ctx.source) != private.platform:
         raise RuntimeError("a private approval request must stay on the turn's platform")
     command = _redact_approval_command(approval_data.get("command", ""))
@@ -38,15 +42,18 @@ def send_private_request(runner: Any, private: shared_chat.PrivateRequest, appro
                 raise RuntimeError("the private approval request does not fit and would be cut")
             coro = adapter.send(private.chat_id, text, metadata=metadata)
         future = runner._schedule(coro, "private approval request scheduling error")
-    # Typing in the group would go on for as long as the person thinks.
-    adapter.pause_typing_for_chat(ctx._status_chat_id)
+    # Typing in the group would go on for as long as the person thinks. A background child's parent turn is over:
+    # the group's typing may be a newer turn's.
+    if not background:
+        adapter.pause_typing_for_chat(ctx._status_chat_id)
     outcome = _approval_send_outcome(future, timeout=15) if future is not None else "failed"
     logger.info("Private approval request send (outcome=%s, request_id=%s)", outcome, request_id)
     if outcome != "sent":
-        adapter.resume_typing_for_chat(ctx._status_chat_id)
+        if not background:
+            adapter.resume_typing_for_chat(ctx._status_chat_id)
         raise RuntimeError("the private approval request was not confirmed as delivered")
     message_id = getattr(future.result(timeout=0), "message_id", None) if buttons else None
-    _when_it_ends(runner, private, request_id, command, description, message_id)
+    _when_it_ends(runner, private, request_id, command, description, message_id, background)
     if not getattr(runner, "_private_approval_line_sent", False):  # one line per turn, however many steps ask
         runner._private_approval_line_sent = True
         runner._schedule(adapter.send(ctx._status_chat_id, shared_chat.NEUTRAL_LINE,
@@ -54,7 +61,7 @@ def send_private_request(runner: Any, private: shared_chat.PrivateRequest, appro
                          "approval neutral line scheduling error")
 
 
-def _when_it_ends(runner, private, request_id, command: str, description: str, card_message_id) -> None:
+def _when_it_ends(runner, private, request_id, command: str, description: str, card_message_id, background) -> None:
     """Typing in the group resumes. On a timeout the private chat learns that the step did not run. The group learns nothing from here."""
     from approval.gate import register_gateway_settle
     from gateway.run_turn_runner_approval_settle import _edit_card
@@ -70,8 +77,10 @@ def _when_it_ends(runner, private, request_id, command: str, description: str, c
             logger.debug("private approval expiry notice failed", exc_info=True)
 
     def settle(reason: str) -> None:
-        adapter.resume_typing_for_chat(runner._ctx._status_chat_id)
+        if not background:
+            adapter.resume_typing_for_chat(runner._ctx._status_chat_id)
         if reason == "timeout":
             runner._schedule(notify(), "private approval expiry notice scheduling error")
 
-    register_gateway_settle(runner._ctx.session_key or "", request_id, settle)
+    if not register_gateway_settle(runner._ctx.session_key or "", request_id, settle):
+        settle("resolved")  # answered before the receipt came back: nobody else would resume the typing

@@ -225,19 +225,23 @@ def _await_gateway_decision(session_key: str, notify_cb, approval_data: dict, *,
     owner = current(session_key)
     keys = list(approval_data.get("pattern_keys") or [])
     from approval import shared_chat
-    route = shared_chat.route()
-    if route.kind == "block":  # it may have changed since the gate looked; nothing was queued or sent
-        return {"resolved": False, "choice": None, "notify_failed": True, "shared_chat": True}
-    entry = _ApprovalEntry(approval_data)
-    entry.take_route(route)
-    if identity is not None:
-        # Two commands that render alike after redaction must not share one session/always answer.
-        entry.identity = _identity_digest(identity)
-    entry.owner = owner
-    # Captured before the entry is published: a coalesced follower can find it while the pre-request
-    # hooks still run, and must wait this same timeout rather than re-read a since-edited config.
-    timeout_s = entry.data["timeout_s"] = (
-        shared_chat.private_timeout_s() if entry.private is not None else _ctx._get_approval_timeout())
+
+    def _new_entry():
+        """The entry of one prompt, on the route that holds now; None when there is none (any more)."""
+        route = shared_chat.route()
+        if route.kind == "block":
+            return None
+        entry = _ApprovalEntry(approval_data)
+        entry.take_route(route)
+        if identity is not None:
+            # Two commands that render alike after redaction must not share one session/always answer.
+            entry.identity = _identity_digest(identity)
+        entry.owner = owner
+        # Captured before the entry is published: a coalesced follower can find it while the pre-request
+        # hooks still run, and must wait this same timeout rather than re-read a since-edited config.
+        entry.data["timeout_s"] = (
+            shared_chat.private_timeout_s() if entry.private is not None else _ctx._get_approval_timeout())
+        return entry
 
     def _enqueue() -> None:
         if entry.private is not None:  # its short code must name one request only
@@ -252,6 +256,10 @@ def _await_gateway_decision(session_key: str, notify_cb, approval_data: dict, *,
     # followers to prompt for themselves; they re-coalesce behind whichever re-prompts first, so the
     # user still sees one prompt at a time (the answered leader is already off the queue).
     while True:
+        entry = _new_entry()
+        if entry is None:  # nothing was queued or sent
+            return {"resolved": False, "choice": None, "notify_failed": True, "shared_chat": True}
+        timeout_s = entry.data["timeout_s"]
         with _approval._lock:
             leader = None
             if not preparing_terminal_approval():
@@ -311,7 +319,10 @@ def _await_gateway_decision(session_key: str, notify_cb, approval_data: dict, *,
         _ctx._fire_approval_hook("pre_approval_request", **payload)
         # Bridges sync agent thread → async gateway.
         try:
-            notify_cb(dict(entry.data))
+            # The destination travels with the request: a notifier never has to look it up, and so never takes
+            # a request that is gone for one that belongs in the turn's chat.
+            notify_cb(dict(entry.data) if entry.private is None
+                      else {**entry.data, shared_chat.PRIVATE_KEY: entry.private})
             approval_published()
             # Bounded delivery trace (#138133): the notifier completed without raising, which is
             # the last record the wait side has of the prompt until it settles. Correlation only —

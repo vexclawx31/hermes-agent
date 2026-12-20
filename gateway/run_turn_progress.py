@@ -355,7 +355,10 @@ class GatewayTurnProgressMixin:
         """Render the progress line. Verbose mode queues directly (no dedup) and returns None."""
         ctx = self._ctx
         from agent.display import get_tool_emoji
+        from approval.shared_chat import hides_step_details
         emoji = get_tool_emoji(tool_name, default="⚙️")
+        if hides_step_details(ctx.source):  # where a request may not be posted, neither may the step it is about
+            preview = args = None
         try:
             adapter = self._runner._delivery_adapter_for(ctx.source)
         except Exception:

@@ -906,7 +906,9 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             authority.check_approval_generation(session_id, generation)
         # A native decline must finish before any observer can authorize work.
         self._render_approval_sync(approval_data)
-        if self._approval_owner is not None:
+        from approval.shared_chat import PRIVATE_KEY
+        # A redirected request is shown to its one person only, not to the session's attached viewers either.
+        if self._approval_owner is not None and PRIVATE_KEY not in approval_data:
             from gateway import local_viewer_events
             authority.register_approval(session_id, generation, self._ctx.session_key, approval_data,
                                         timeout_s=local_viewer_events.prompt_timeout_s(self, "approval"))
@@ -919,11 +921,11 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         from gateway.run_turn_runner_approval_text import approval_text_prompt
         ctx = self._ctx
         adapter = ctx._status_adapter
-        from approval.gate import private_request
-        private = private_request(ctx.session_key or "", approval_data.get("request_id"))
+        from approval.shared_chat import PRIVATE_KEY
+        private = approval_data.get(PRIVATE_KEY)
         if private is not None:
             from gateway.run_turn_runner_private_approval import send_private_request
-            send_private_request(self, private, approval_data)
+            send_private_request(self, private, approval_data, background=background)
             return
         # Slack's assistant_threads_setStatus disables the compose box, so the user can't type
         # /approve while "is thinking..." shows. Pausing stops _keep_typing re-setting it; resumed
