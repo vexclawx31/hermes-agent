@@ -52,6 +52,9 @@ dependencies = [
   "httpx[socks]==0.28.1; python_version >= '3.14'",
   "rich==14.3.4; python_version >= '3.14'",
   "tomli-w==1.2.0; python_version >= '3.14'",  # Preserve relative dependency paths in staged plugin metadata.
+  # Hermes itself reads YAML through hermes_yaml. Agents' own scripts still import PyYAML with this
+  # interpreter (cron scripts run on sys.executable), so the fork keeps the package it always shipped.
+  "PyYAML==6.0.5; python_version >= '3.14'",
   # 0.18.17 requires ruamel.yaml.clib on 3.14, which has no Windows ARM64 wheel.
   "ruamel.yaml==0.18.16; python_version >= '3.14'",
   # 0.18.16 only pulls in its C parser below 3.14, so every 3.14 install parsed YAML
