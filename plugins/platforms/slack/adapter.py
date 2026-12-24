@@ -2025,9 +2025,11 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         return f"{team_id}:{event_id}" if team_id else str(event_id)
 
     @classmethod
-    def _turn_claim_id(cls, team_id: str, ts: str) -> str:
-        """Dedup id of the one turn a message may start, whichever copy (original, edit) starts it."""
-        return cls._workspace_event_id(team_id, f"{ts}:turn")
+    def _message_claim_id(cls, team_id: str, message: dict) -> str:
+        """Identity shared by every copy (original, edit) of one message; empty without a ts.
+        Slack's ts is only unique within one conversation of one workspace."""
+        ts = str(message.get("ts") or "")
+        return cls._workspace_event_id(team_id, f"{message.get('channel') or ''}:{ts}") if ts else ""
 
     @staticmethod
     def _workspace_message_marker(team_id: str, message_id: str) -> Any:
@@ -3680,8 +3682,8 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             "team_id": team_id, "user_id": user_id}
 
     def _remember_processed_message_ts(self, ts: str) -> None:
-        """Claim a message ts for the ``message_changed`` guard: on entry (suppresses mid-flight
-        unfurls) and after construction (refreshes LRU recency). Bounded."""
+        """Claim a message (``_message_claim_id``) for the ``message_changed`` guard: on entry
+        (suppresses mid-flight unfurls) and after construction (refreshes LRU recency). Bounded."""
         if not ts:
             return
         self._processed_message_ts[ts] = time.time()
@@ -4448,7 +4450,8 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
                 chat_type="dm" if is_dm else "group")
         return True
 
-    def _normalize_changed_message(self, event: dict) -> Optional[dict]:
+    def _normalize_changed_message(
+        self, event: dict, payload: Optional[dict] = None) -> Optional[dict]:
         """Turn a ``message_changed`` envelope into a plain message event.
         None if malformed or the original was already routed to the agent. The edit's own ts rides
         along as ``_slack_changed_event_ts`` for dedup."""
@@ -4456,8 +4459,6 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         if not isinstance(updated_message, dict):
             return None
         original_message_ts = str(updated_message.get("ts") or "")
-        if original_message_ts and original_message_ts in self._processed_message_ts:
-            return None
         edited = updated_message.get("edited")
         edited_ts = str(edited.get("ts") or "") if isinstance(edited, dict) else ""
         outer_event_ts = str(event.get("ts") or "")
@@ -4469,6 +4470,10 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         for key in ("channel", "channel_type", "team", "team_id"):
             if not normalized_event.get(key) and event.get(key):
                 normalized_event[key] = event.get(key)
+        team_id = self._event_team_id(
+            normalized_event, payload, install_set=getattr(self, "_team_clients", None))
+        if self._message_claim_id(team_id, normalized_event) in self._processed_message_ts:
+            return None
         if changed_event_ts:
             normalized_event["_slack_changed_event_ts"] = changed_event_ts
         return normalized_event
@@ -4653,24 +4658,20 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         self._evict_oldest_by_ts(self._reacting_message_ids, self._REACTING_MESSAGE_IDS_MAX)
 
     async def _handle_slack_message(self, event: dict, payload: Optional[dict] = None) -> None:
-        """Guard around :meth:`_handle_slack_message_impl`: the impl claims the ts early (no second
-        turn from a mid-flight unfurl); if THIS call newly claimed it and raises, release the claim
-        so a retry/edit can re-drive it. Pre-existing claims stay."""
-        _ts = str((event or {}).get("ts") or "")
-        # getattr: bare test doubles (object.__new__) may lack the map.
-        _claims = getattr(self, "_processed_message_ts", None)
-        _was_claimed = bool(_ts) and _claims is not None and _ts in _claims
+        """Guard around :meth:`_handle_slack_message_impl`: the impl claims the message early (no
+        second turn from a mid-flight unfurl). If THIS call won the claim and then fails or is
+        cancelled, release exactly the ids it holds so a redelivery or edit can re-drive the turn."""
+        held: list[str] = []
         try:
-            return await self._handle_slack_message_impl(event, payload)
+            return await self._handle_slack_message_impl(event, payload, held)
         except BaseException:
-            _claims = getattr(self, "_processed_message_ts", None)
-            if _ts and not _was_claimed and _claims is not None and _ts in _claims:
-                _claims.pop(_ts, None)
-                self._dedup.discard(self._turn_claim_id(self._event_team_id(
-                    event, payload, install_set=getattr(self, "_team_clients", None)), _ts))
+            for claim in held:
+                self._processed_message_ts.pop(claim, None)
+                self._dedup.discard(claim)
+            if held:
                 logger.warning(
-                    "[%s] handler failed after claiming ts=%s; claim released "
-                    "so a retry or edit can re-drive the turn", self.name, _ts)
+                    "[%s] handler failed after claiming %s; claim released "
+                    "so a redelivery or edit can re-drive the turn", self.name, held[0])
             raise
 
     async def _drop_bot_sender(self, event: dict) -> bool:
@@ -4717,7 +4718,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
                 (_bot_profile.get("name") if isinstance(_bot_profile, dict) else "") or "",
                 event.get("channel", ""), event.get("ts", ""), event.get("thread_ts", ""))
         if event.get("subtype") == "message_changed":
-            normalized = self._normalize_changed_message(event)
+            normalized = self._normalize_changed_message(event, payload)
             if normalized is None:
                 return None
             event = normalized
@@ -4827,8 +4828,9 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             self._register_mentioned_thread(thread_ts, team_id=team_id)
         return text, original_text, command_probe_text, is_command_text
 
-    async def _handle_slack_message_impl(self, event: dict, payload: Optional[dict] = None) -> None:
-        """Handle an incoming Slack message event."""
+    async def _handle_slack_message_impl(
+        self, event: dict, payload: Optional[dict], held: list[str]) -> None:
+        """Handle an incoming Slack message event. Ids this call claims are added to ``held``."""
         accepted = await self._prefilter_inbound(event, payload)
         if accepted is None:
             return
@@ -4919,13 +4921,16 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         # ts, so only the `_processed_message_ts` guard stops a duplicate turn, and it must be set
         # before the slow enrichment awaits. Claiming before the filters would let an ignored
         # original block a later "@bot" edit from summoning the bot. The gate above may await
-        # Slack, so original and unfurl can both get this far: the first claim wins, per workspace.
-        _claim_ts = str(event.get("ts") or "")
-        if _claim_ts:
-            if self._dedup.is_duplicate(self._turn_claim_id(dedup_team_id, _claim_ts)):
-                logger.debug("[Slack] Dropping second copy of message ts=%s", _claim_ts)
+        # Slack, so original and unfurl can both get this far: the first claim wins.
+        claim_id = self._message_claim_id(dedup_team_id, event)
+        if claim_id:
+            if claim_id in self._processed_message_ts:
+                logger.debug("[Slack] Dropping second copy of message %s", claim_id)
                 return
-            self._remember_processed_message_ts(_claim_ts)
+            self._remember_processed_message_ts(claim_id)
+            held.append(claim_id)
+            held += [self._workspace_event_id(dedup_team_id, event_ts)
+                     for event_ts in (ts, event.get("_slack_changed_event_ts")) if event_ts]
         if is_mentioned:
             text, original_text, command_probe_text, is_command_text = self._apply_bot_mention(
                 text, original_text, command_probe_text, is_command_text, bot_uid, thread_ts,
@@ -4960,8 +4965,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             msg_event.text = (
                 f"[Slack app context: user is viewing channel {context_channel_id}]\n\n"
                 f"{msg_event.text}")
-        if ts:
-            self._remember_processed_message_ts(ts)
+        self._remember_processed_message_ts(claim_id)
         await self.handle_message(msg_event)
 
     async def _build_message_event(
