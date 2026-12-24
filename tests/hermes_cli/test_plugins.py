@@ -1392,6 +1392,39 @@ class TestForceReloadSymmetry:
 
         assert len(starts) == 2
 
+    @pytest.mark.parametrize("field", ["session_id", "session_key"])
+    def test_memory_checks_are_independent_across_sessions(self, monkeypatch, field):
+        """A simultaneous check in another chat must receive its own policy verdict."""
+        monkeypatch.setattr("hermes_cli.plugins._resolve_hook_callback_timeout", lambda: 5.0)
+        entered = threading.Event()
+        release = threading.Event()
+        first = []
+
+        def policy(**payload):
+            if payload[field] == "one":
+                entered.set()
+                assert release.wait(10)
+                return "omit"
+            return "allow"
+
+        mgr = PluginManager()
+        mgr._hooks["filter_builtin_memory"] = [policy]
+
+        def check(value):
+            payload = {"session_id": "", "session_key": "", field: value}
+            return mgr.invoke_hook("filter_builtin_memory", **payload)
+
+        worker = threading.Thread(target=lambda: first.extend(check("one")), daemon=True)
+        worker.start()
+        try:
+            assert entered.wait(3)
+            assert check("two") == ["allow"]
+            assert check("one")[0]["action"] == "block"
+        finally:
+            release.set()
+            worker.join(5)
+        assert first == ["omit"]
+
     def test_repeated_same_call_identity_still_deduplicated(self, monkeypatch):
         """Negative control: the same call identity stays a duplicate while its worker
         is still running, so the running gate (not timeout suppression) dedupes it."""
