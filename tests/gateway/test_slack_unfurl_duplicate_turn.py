@@ -244,13 +244,14 @@ class TestUnfurlDuringThreadGate:
 
 
 class TestClaimDoesNotSwallowRealMessages:
+    @pytest.mark.parametrize("make_other", [_original_event, _unfurl_event])
     @pytest.mark.parametrize("team, channel", [("T0OTHER", CHANNEL), (TEAM, "C0OTHER")])
-    def test_same_ts_elsewhere_is_another_message(self, team, channel):
-        """An edit that adds a mention in another workspace or channel may share the ts."""
+    def test_same_ts_elsewhere_is_another_message(self, team, channel, make_other):
+        """A message or edit in another workspace or channel may share the ts."""
         delivered = []
         adapter = _make_adapter(delivered)
         adapter._resolve_user_name = AsyncMock(return_value="richard")
-        other = _unfurl_event()
+        other = make_other()
         other.update(team=team, channel=channel)
 
         async def scenario():
@@ -384,21 +385,19 @@ class TestClaimReleasedOnFailure:
         asyncio.run(scenario())
         assert len(delivered) == 1
 
-    @pytest.mark.parametrize("first_copy", [_original_event, _unfurl_event])
-    def test_identical_redelivery_after_a_failure_is_answered(self, first_copy):
-        """Whichever copy fails, neither its own replay nor the original stays blocked."""
-        for retry in (first_copy, _original_event):
-            delivered = []
-            adapter = _make_adapter(delivered)
-            adapter._resolve_user_name = AsyncMock(side_effect=[RuntimeError("boom"), "richard"])
+    @pytest.mark.parametrize("make_event", [_original_event, _unfurl_event])
+    @pytest.mark.parametrize("fails_in", ["_channel_gate_allows", "_resolve_user_name"])
+    def test_identical_redelivery_after_a_failure_is_answered(self, make_event, fails_in):
+        """Before the claim (gate) or after it, a failed copy blocks neither itself nor its replay."""
+        delivered = []
+        adapter = _make_adapter(delivered)
+        adapter._resolve_user_name = AsyncMock(return_value="richard")
+        setattr(adapter, fails_in, AsyncMock(side_effect=[asyncio.CancelledError(), "richard"]))
 
-            async def scenario():
-                if first_copy is _unfurl_event:
-                    # The original was already seen, and lost the claim to the edit.
-                    adapter._dedup.is_duplicate(f"{TEAM}:{ORIGINAL_TS}")
-                with pytest.raises(RuntimeError):
-                    await adapter._handle_slack_message(first_copy(), _body())
-                await adapter._handle_slack_message(retry(), _body())
+        async def scenario():
+            with pytest.raises(asyncio.CancelledError):
+                await adapter._handle_slack_message(make_event(), _body())
+            await adapter._handle_slack_message(make_event(), _body())
 
-            asyncio.run(scenario())
-            assert len(delivered) == 1
+        asyncio.run(scenario())
+        assert len(delivered) == 1
