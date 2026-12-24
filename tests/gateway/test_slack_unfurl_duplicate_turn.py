@@ -60,6 +60,7 @@ CHANNEL = "C0BF1EYUA9H"
 TEAM = "T025KND0E"
 ORIGINAL_TS = "1787365409.908499"
 UNFURL_EVENT_TS = "1787365411.012100"
+CLAIM_ID = f"{TEAM}:{CHANNEL}:{ORIGINAL_TS}"
 USER = "U0374GH838U"
 
 
@@ -179,7 +180,87 @@ class TestUnfurlDuringInflightMessage:
         assert len(delivered) == 1
 
 
+class TestUnfurlDuringThreadGate:
+    """The unfurl lands while the original is still in the channel gate, before its claim.
+
+    An unmentioned reply in the bot's own thread looks up the thread root through the Slack
+    API first. Both copies pass the edit guard in that window, so the claim itself must refuse
+    the second one. Production, 2026-12-24: the second copy interrupted the first and was then
+    refused at admission, so the message was never answered.
+    """
+
+    @pytest.mark.parametrize("original_finishes_first", [True, False])
+    def test_only_one_copy_becomes_a_turn(self, original_finishes_first):
+        delivered, _adapter = self._run_both(original_finishes_first)
+        assert len(delivered) == 1
+
+    @pytest.mark.parametrize("original_finishes_first", [True, False])
+    def test_losing_copy_cancelled_in_the_gate_keeps_the_winners_claim(self, original_finishes_first):
+        delivered, adapter = self._run_both(original_finishes_first, cancel_loser=True)
+        assert len(delivered) == 1
+        assert CLAIM_ID in adapter._processed_message_ts
+
+    def _run_both(self, original_finishes_first, cancel_loser=False):
+        delivered = []
+        adapter = _make_adapter(delivered)
+        adapter._resolve_user_name = AsyncMock(return_value="richard")
+        adapter._hydrate_thread_context = AsyncMock(return_value=(None, [], []))
+        original, unfurl = _original_event(), _unfurl_event()
+        for message in (original, unfurl["message"]):
+            message["text"] = "see https://example.com/a"
+            message["thread_ts"] = "1787365000.000100"
+        gates = []
+
+        async def _slow_root_lookup(**_kwargs):
+            gate = asyncio.Event()
+            gates.append(gate)
+            await gate.wait()
+            return "self_bot", False
+
+        adapter._thread_root_owner_and_mentions = _slow_root_lookup
+
+        async def _wait_for_gates(count):
+            while len(gates) < count:
+                await asyncio.sleep(0)
+
+        async def scenario():
+            tasks = []
+            for count, event in enumerate((original, unfurl), start=1):
+                tasks.append(asyncio.create_task(adapter._handle_slack_message(event, _body())))
+                await asyncio.wait_for(_wait_for_gates(count), timeout=5.0)
+            winner, loser = (0, 1) if original_finishes_first else (1, 0)
+            gates[winner].set()
+            await asyncio.wait_for(tasks[winner], timeout=5.0)
+            if cancel_loser:
+                tasks[loser].cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await tasks[loser]
+                return
+            gates[loser].set()
+            await asyncio.wait_for(tasks[loser], timeout=5.0)
+
+        asyncio.run(scenario())
+        return delivered, adapter
+
+
 class TestClaimDoesNotSwallowRealMessages:
+    @pytest.mark.parametrize("make_other", [_original_event, _unfurl_event])
+    @pytest.mark.parametrize("team, channel", [("T0OTHER", CHANNEL), (TEAM, "C0OTHER")])
+    def test_same_ts_elsewhere_is_another_message(self, team, channel, make_other):
+        """A message or edit in another workspace or channel may share the ts."""
+        delivered = []
+        adapter = _make_adapter(delivered)
+        adapter._resolve_user_name = AsyncMock(return_value="richard")
+        other = make_other()
+        other.update(team=team, channel=channel)
+
+        async def scenario():
+            await adapter._handle_slack_message(_original_event(), _body())
+            await adapter._handle_slack_message(other, {"team_id": team})
+
+        asyncio.run(scenario())
+        assert len(delivered) == 2
+
     def test_a_different_message_is_unaffected(self):
         """Claiming one ts must not suppress an unrelated message."""
         delivered = []
@@ -272,7 +353,7 @@ class TestClaimReleasedOnFailure:
             with pytest.raises(RuntimeError):
                 await adapter._handle_slack_message(_original_event(), _body())
             # The failed invocation must not leave the ts claimed...
-            assert ORIGINAL_TS not in adapter._processed_message_ts
+            assert CLAIM_ID not in adapter._processed_message_ts
             # ...so a user edit of the unanswered message still summons the bot.
             await adapter._handle_slack_message(edit, _body())
 
@@ -287,7 +368,7 @@ class TestClaimReleasedOnFailure:
 
         async def scenario():
             await adapter._handle_slack_message(_original_event(), _body())
-            assert ORIGINAL_TS in adapter._processed_message_ts
+            assert CLAIM_ID in adapter._processed_message_ts
             # A later invocation for the same ts that fails must not strip
             # the claim the successful turn already holds.
             adapter._resolve_user_name = AsyncMock(
@@ -299,7 +380,24 @@ class TestClaimReleasedOnFailure:
                 await adapter._handle_slack_message(second, _body())
             except RuntimeError:
                 pass
-            assert ORIGINAL_TS in adapter._processed_message_ts
+            assert CLAIM_ID in adapter._processed_message_ts
+
+        asyncio.run(scenario())
+        assert len(delivered) == 1
+
+    @pytest.mark.parametrize("make_event", [_original_event, _unfurl_event])
+    @pytest.mark.parametrize("fails_in", ["_channel_gate_allows", "_resolve_user_name"])
+    def test_identical_redelivery_after_a_failure_is_answered(self, make_event, fails_in):
+        """Before the claim (gate) or after it, a failed copy blocks neither itself nor its replay."""
+        delivered = []
+        adapter = _make_adapter(delivered)
+        adapter._resolve_user_name = AsyncMock(return_value="richard")
+        setattr(adapter, fails_in, AsyncMock(side_effect=[asyncio.CancelledError(), "richard"]))
+
+        async def scenario():
+            with pytest.raises(asyncio.CancelledError):
+                await adapter._handle_slack_message(make_event(), _body())
+            await adapter._handle_slack_message(make_event(), _body())
 
         asyncio.run(scenario())
         assert len(delivered) == 1
