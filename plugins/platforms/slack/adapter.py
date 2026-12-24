@@ -2024,6 +2024,11 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         """Scope Slack's workspace-local event/message ids for deduplication."""
         return f"{team_id}:{event_id}" if team_id else str(event_id)
 
+    @classmethod
+    def _turn_claim_id(cls, team_id: str, ts: str) -> str:
+        """Dedup id of the one turn a message may start, whichever copy (original, edit) starts it."""
+        return cls._workspace_event_id(team_id, f"{ts}:turn")
+
     @staticmethod
     def _workspace_message_marker(team_id: str, message_id: str) -> Any:
         """Return an in-memory routing marker without changing legacy no-team tests."""
@@ -4661,6 +4666,8 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             _claims = getattr(self, "_processed_message_ts", None)
             if _ts and not _was_claimed and _claims is not None and _ts in _claims:
                 _claims.pop(_ts, None)
+                self._dedup.discard(self._turn_claim_id(self._event_team_id(
+                    event, payload, install_set=getattr(self, "_team_clients", None)), _ts))
                 logger.warning(
                     "[%s] handler failed after claiming ts=%s; claim released "
                     "so a retry or edit can re-drive the turn", self.name, _ts)
@@ -4911,9 +4918,13 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         # Claim the message ts HERE: a link unfurl emits `message_changed` with a different event
         # ts, so only the `_processed_message_ts` guard stops a duplicate turn, and it must be set
         # before the slow enrichment awaits. Claiming before the filters would let an ignored
-        # original block a later "@bot" edit from summoning the bot.
+        # original block a later "@bot" edit from summoning the bot. The gate above may await
+        # Slack, so original and unfurl can both get this far: the first claim wins, per workspace.
         _claim_ts = str(event.get("ts") or "")
         if _claim_ts:
+            if self._dedup.is_duplicate(self._turn_claim_id(dedup_team_id, _claim_ts)):
+                logger.debug("[Slack] Dropping second copy of message ts=%s", _claim_ts)
+                return
             self._remember_processed_message_ts(_claim_ts)
         if is_mentioned:
             text, original_text, command_probe_text, is_command_text = self._apply_bot_mention(

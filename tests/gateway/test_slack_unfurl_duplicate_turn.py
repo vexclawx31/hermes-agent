@@ -179,6 +179,52 @@ class TestUnfurlDuringInflightMessage:
         assert len(delivered) == 1
 
 
+class TestUnfurlDuringThreadGate:
+    """The unfurl lands while the original is still in the channel gate, before its claim.
+
+    An unmentioned reply in the bot's own thread looks up the thread root through the Slack
+    API first. Both copies pass the edit guard in that window, so the claim itself must refuse
+    the second one. Production, 2026-12-24: the second copy interrupted the first and was then
+    refused at admission, so the message was never answered.
+    """
+
+    @pytest.mark.parametrize("original_finishes_first", [True, False])
+    def test_only_one_copy_becomes_a_turn(self, original_finishes_first):
+        delivered = []
+        adapter = _make_adapter(delivered)
+        adapter._resolve_user_name = AsyncMock(return_value="richard")
+        adapter._hydrate_thread_context = AsyncMock(return_value=(None, [], []))
+        original, unfurl = _original_event(), _unfurl_event()
+        for message in (original, unfurl["message"]):
+            message["text"] = "see https://example.com/a"
+            message["thread_ts"] = "1787365000.000100"
+        gates = []
+
+        async def _slow_root_lookup(**_kwargs):
+            gate = asyncio.Event()
+            gates.append(gate)
+            await gate.wait()
+            return "self_bot", False
+
+        adapter._thread_root_owner_and_mentions = _slow_root_lookup
+
+        async def _wait_for_gates(count):
+            while len(gates) < count:
+                await asyncio.sleep(0)
+
+        async def scenario():
+            tasks = []
+            for count, event in enumerate((original, unfurl), start=1):
+                tasks.append(asyncio.create_task(adapter._handle_slack_message(event, _body())))
+                await asyncio.wait_for(_wait_for_gates(count), timeout=5.0)
+            for index in (0, 1) if original_finishes_first else (1, 0):
+                gates[index].set()
+                await asyncio.wait_for(tasks[index], timeout=5.0)
+
+        asyncio.run(scenario())
+        assert len(delivered) == 1
+
+
 class TestClaimDoesNotSwallowRealMessages:
     def test_a_different_message_is_unaffected(self):
         """Claiming one ts must not suppress an unrelated message."""
