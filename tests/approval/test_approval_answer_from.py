@@ -9,8 +9,11 @@ import pytest
 
 from approval import answer_from, context as approval_context, gate, gateway_wait, shared_chat
 from approval.gate import is_approved, resolve_gateway_approval, resolve_gateway_approval_card
+from gateway.session_context import clear_session_vars, set_session_vars
+from gateway.session_detached import detached_key
 from hermes_constants import get_hermes_home
 from tests.waiting import wait_until
+from tools.builtin.files.guards import _request_protected_instruction_approval
 
 SLACK = "agent:main:slack:dm:D0MADEUP"
 LOCAL = "agent:main:local:dm:made-up"
@@ -49,7 +52,6 @@ class Asked:
         self.shown, self.result = [], None
 
         def turn():
-            from gateway.session_context import clear_session_vars, set_session_vars
             token = approval_context.set_current_session_key(session_key)
             tokens = set_session_vars(platform=platform, chat_id=chat_id, chat_type=chat_type, user_id="U1",
                                       session_key=session_key)
@@ -156,6 +158,31 @@ def test_either_sign_of_a_messaging_chat_protects_it(key, platform):
     assert resolve_gateway_approval(key, "once") == 0
     assert resolve_gateway_approval(key, "deny") == 1
     assert asked.approved() is False
+
+
+def test_a_conversation_its_chat_moved_past_has_no_channel():
+    """After ``/new`` in the chat it goes on in the apps: answered there, but "always" is worth "once"."""
+    configure(answer_from="channel")
+    key = detached_key(SLACK, "20260101_old")
+    asked = Asked(key, "local")
+    assert "answer_in" not in asked.shown[0] and not answer_from.yolo_refusal(key)
+    assert resolve_gateway_approval(key, "always") == 1
+    assert asked.approved() is True and not saved_allowlist() and not is_approved(SLACK, KEY)
+
+
+@pytest.mark.parametrize(("setting", "written"), [("any", True), ("channel", False)])
+def test_the_local_panel_does_not_open_a_protected_instruction_file(monkeypatch, setting, written):
+    configure(answer_from=setting)
+    monkeypatch.delenv("HERMES_EXEC_ASK")
+    monkeypatch.setattr("tools.terminal_tool._get_approval_callback", lambda: lambda *_a, **_kw: "once")
+    token = approval_context.set_current_session_key(SLACK)
+    tokens = set_session_vars(platform="slack", chat_id="D0MADEUP", chat_type="dm", user_id="U1", session_key=SLACK)
+    try:
+        refusal = _request_protected_instruction_approval(["AGENTS.md"])
+    finally:
+        clear_session_vars(tokens)
+        approval_context.reset_current_session_key(token)
+    assert (refusal is None) is written
 
 
 @pytest.mark.parametrize("value", ["chanel", "", True, ["any"], 0])

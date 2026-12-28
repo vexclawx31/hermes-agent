@@ -8,7 +8,8 @@ Refusing, switching off and tightening are open to everyone. A chat that is not 
 has no channel to prove anything: its requests are answered as ever, but its "always" counts as "once", because the
 permanent list applies to the protected chats too.
 
-A safeguard, not a wall: whoever can write the profile's ``config.yaml`` can change this setting as well.
+A safeguard, not a wall: whoever can write the profile's ``config.yaml`` can change this setting as well, and a gateway
+that starts with an unreadable ``config.yaml`` runs on the defaults, so on ``any``.
 """
 
 from __future__ import annotations
@@ -34,10 +35,11 @@ def channel_only() -> bool:
 
 
 def _chat_platform(session_key: Any) -> str:
-    """The messaging platform a gateway session key names (``agent:<profile>:<platform>:...``), else ''."""
+    """The messaging platform a gateway session key names (``agent:<profile>:<platform>:...``), else ''. A conversation
+    its chat moved past (``gateway.session_detached``) goes on in the apps alone, so it has no channel either."""
     parts = str(session_key or "").split(":")
     platform = parts[2].strip().lower() if len(parts) > 3 and parts[0] == "agent" else ""
-    return "" if platform in _ctx._NOT_A_MESSAGING_CHAT else platform
+    return "" if platform == "detached" or platform in _ctx._NOT_A_MESSAGING_CHAT else platform
 
 
 def protected_chat(session_key: Any) -> str:

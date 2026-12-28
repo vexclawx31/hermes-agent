@@ -294,6 +294,7 @@ def _request_protected_instruction_approval(reasons: list[str], task_id: str = "
 
     try:
         import approval.gate as _approval
+        from approval.answer_from import protected_turn
         from approval.context import _fire_approval_hook, get_current_session_key
         from approval.gateway_wait import _await_gateway_decision
         from approval.prompt import prompt_dangerous_approval
@@ -348,7 +349,7 @@ def _request_protected_instruction_approval(reasons: list[str], task_id: str = "
         # -q (every kanban worker), cron and unattended platforms can have a callback registered that nobody
         # answers: fail closed now, and never auto-approve, whatever approvals.<context>_mode says.
         from approval.context import _no_user_can_answer
-        if _no_user_can_answer():
+        if _no_user_can_answer() or protected_turn(session_key):  # the local panel is not a protected chat's channel
             return blocked.format(why=_NO_HUMAN)
         # Same observer payload as the gateway branch (#131876), fired like the
         # dangerous-command CLI prompt in approval/gate.py.

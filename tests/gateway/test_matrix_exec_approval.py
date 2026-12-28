@@ -33,6 +33,6 @@ class TestMatrixExecApprovalReactions:
         with patch("approval.gate.resolve_gateway_approval", return_value=1) as mock_resolve:
             await adapter._on_reaction(event)
 
-        mock_resolve.assert_called_once_with("sess-1", "once", request_id="req-1")
+        mock_resolve.assert_called_once_with("sess-1", "once", request_id="req-1", from_channel=True)
         assert "$target" not in adapter._approval_prompts_by_event
         assert "sess-1" not in adapter._approval_prompt_by_session

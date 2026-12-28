@@ -110,13 +110,20 @@ def _worker_config(authority, policy):
     ``command_allowlist`` is approval state rather than launch policy: an ``always`` grant an
     earlier worker of an ordinary session persisted, or one the operator removed by hand, comes
     from the live profile file, as it did before the child's config was frozen. Bypass sessions
-    never read the profile."""
+    never read the profile, but for ``approvals.answer_from``: it guards the profile's other chats
+    against an ``always`` given here."""
     config = policy.config(authority)
     home = Path(str(authority.profile_id))
-    if policy.ignore_user_config or not home.is_absolute():
+    if not home.is_absolute():
         return config
     from gateway.run import _load_gateway_config
     live = _load_gateway_config(home / 'config.yaml')
+    if live:  # {} also means unreadable: keep what was frozen
+        frozen, answer_from = config.get('approvals') or {}, (live.get('approvals') or {}).get('answer_from')
+        if answer_from is not None or 'answer_from' in frozen:
+            config['approvals'] = {**frozen, 'answer_from': 'any' if answer_from is None else answer_from}
+    if policy.ignore_user_config:
+        return config
     config.pop('command_allowlist', None)
     if live.get('command_allowlist') is not None:
         config['command_allowlist'] = live['command_allowlist']

@@ -4,6 +4,7 @@ channel is played by an adapter without a network."""
 
 import asyncio
 from contextlib import asynccontextmanager
+import json
 import secrets
 from types import SimpleNamespace
 
@@ -16,13 +17,18 @@ from approval.gateway_wait import _ApprovalEntry
 from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.platforms.base import BasePlatformAdapter, SendResult
 from gateway.platforms.event import MessageEvent
-from gateway.run import GatewayRunner
+from gateway.run import GatewayRunner, _load_gateway_config
 from gateway.session_authority import initialize_session_authority
 from gateway.session_busy_controls import yolo_config
 from gateway.session_contract import SessionActor, SessionRef, Submission
+from gateway.session_ingress_context import native_callback
+from gateway.session_local import _bypass_policy
+from gateway.session_managed_worker import _worker_config
+from gateway.session_policy import build_policy
 from gateway.session_tui_config import config_set
 from hermes_constants import get_hermes_home
 from persistence.core.errors import AuthorityRefusal
+from tests.gateway.test_pre_gateway_dispatch_relay_reader import _acked, _inbound, _relay
 from tests.waiting import async_wait_until
 
 PERSON = "77"
@@ -261,3 +267,55 @@ def test_a_turn_the_gateway_made_itself_is_not_the_channels():
     assert asyncio.run(verdict(internal=True)) is False
     assert asyncio.run(verdict(synthetic=True)) is False
     assert asyncio.run(verdict(_from_channel=False)) is False  # another client's text stays that on every replay
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("word", ["yes", "no"])
+async def test_a_bare_word_over_the_relay_counts_as_the_channels(tmp_path, monkeypatch, word):
+    """The relay admits a person's message itself, past ``handle_message``, while the turn waits."""
+    configure(answer_from="channel")
+    monkeypatch.setenv("GATEWAY_ALLOWED_USERS", "relay-user")
+    async with _relay(tmp_path, monkeypatch) as (_adapter, ws, outgoing, authority, _tasks):
+        runner, frame = authority.runner, _inbound("answer-" + word, text=word)
+        key = "agent:main:telegram:dm:relay-chat"
+        monkeypatch.setattr(runner, "_is_session_running", lambda session_key: session_key == key)
+        entry = _ApprovalEntry({"command": "rm -rf build", "description": "recursive delete"})
+        entry.take_origin(key)
+        assert entry.authority["answer_from"] == "telegram"
+        gate._gateway_queues[key] = [entry]
+        try:
+            await ws.send(json.dumps({"type": "inbound", "event": frame, "bufferId": "answer"}) + "\n")
+            await async_wait_until(lambda: _acked(outgoing), timeout=10, what="the answer acknowledged")
+            assert entry.result == {"yes": "once", "no": "deny"}[word]
+        finally:
+            gate._gateway_queues.pop(key, None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("first", "then"), [("any", "channel"), ("channel", "any")])
+async def test_a_redelivery_after_the_setting_changed_is_the_same_message(tmp_path, monkeypatch, first, then):
+    configure(answer_from=first)
+    async with gateway(tmp_path, monkeypatch) as chat:
+        monkeypatch.setattr(type(chat.authority), "_schedule", lambda self, ref: None)
+        source = chat.adapter.build_source(chat_id=PERSON, chat_type="dm", user_id=PERSON)
+
+        async def delivered():
+            event = MessageEvent(text="Hello", source=source, message_id="same", _from_channel=True)
+            with native_callback(chat.runner, event, get_hermes_home()):
+                return (await chat.authority.admit_native(event)).admission_id
+        admitted = await delivered()
+        configure(answer_from=then)
+        assert await delivered() == admitted
+
+
+@pytest.mark.parametrize("bypass", [False, True])
+@pytest.mark.parametrize(("before", "after"), [("any", "channel"), ("channel", "any"), ("any", None), (None, None)])
+def test_a_managed_worker_follows_the_live_setting(bypass, before, after):
+    home = get_hermes_home()
+    configure(**({"answer_from": before} if before else {}))
+    params = {"source": "cli", "cwd": str(home), "model": "m"}
+    policy = (_bypass_policy({**params, "ignore_user_config": True}, private_secrets={}) if bypass
+              else build_policy(params, _load_gateway_config(home / "config.yaml")))
+    configure(**({"answer_from": after} if after else {}))
+    config = _worker_config(SimpleNamespace(profile_id=str(home)), policy)
+    assert config["approvals"].get("answer_from", "any") == (after or "any")
