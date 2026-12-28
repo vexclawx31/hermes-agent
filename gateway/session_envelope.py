@@ -405,6 +405,7 @@ def restore_native(payload, runner=None):
         restore_origin(event, envelope['automation'])
         restore_producer_descriptor(event, envelope['automation'], runner)
     event._restored_native_input = not event.internal and not event.inherit_channel_pin
+    event._from_channel = envelope.get('from_channel') is True  # ``SessionAuthority._admit_native``
     return event
 
 

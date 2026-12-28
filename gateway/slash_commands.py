@@ -1155,6 +1155,7 @@ class GatewaySlashCommandsMixin(
     async def _handle_approvals_command(self, event: MessageEvent) -> str:
         """Show or persist the profile-wide dangerous-command approval mode."""
         from gateway.slash_access import policy_for_runner_source
+        from approval.answer_from import is_from_channel
         from hermes_cli.approval_mode import run_approval_mode_command
         requested = event.get_command_args().strip() or None
         # This mutates profile-wide security policy. The central slash gate can allow selected
@@ -1165,11 +1166,12 @@ class GatewaySlashCommandsMixin(
             return t("gateway.approvals.admin_only")
         # Approval checks load config dynamically; do not evict the cached agent or alter its
         # system prompt/tool schema (prompt-cache prefix is sacred).
-        return run_approval_mode_command(requested).message
+        return run_approval_mode_command(requested, from_channel=is_from_channel(event)).message
 
     async def _handle_yolo_command(self, event: MessageEvent) -> str | EphemeralReply:
         """Handle /yolo — toggle dangerous command approval bypass for this session only. The flag is
         persisted on the routing entry so it survives a gateway restart."""
+        from approval.answer_from import yolo_refusal
         from approval.gate import is_session_yolo_enabled
         from approval.yolo import toggle_session_yolo
         from gateway.slash_access import policy_for_runner_source
@@ -1195,6 +1197,8 @@ class GatewaySlashCommandsMixin(
                     event.source, group_sessions_per_user=getattr(self.config, "group_sessions_per_user", True),
                     thread_sessions_per_user=getattr(self.config, "thread_sessions_per_user", False)):
                 return EphemeralReply(t("gateway.yolo.shared_refused"))
+            if refusal := yolo_refusal(session_key, event):
+                return EphemeralReply(refusal)
         # Off the loop: the persist is a routing-store write (thread-safe, like AsyncSessionStore's calls).
         await asyncio.to_thread(toggle_session_yolo, session_key, enabled=enable, persist=persist)
         return EphemeralReply(t("gateway.yolo.enabled" if enable else "gateway.yolo.disabled"))
@@ -1462,7 +1466,8 @@ class GatewaySlashCommandsMixin(
     async def _handle_approve_command(self, event: MessageEvent) -> Optional[str]:
         """Handle /approve — unblock waiting agent thread(s). They block inside approval/gate.py;
         signalling the event resumes them so the command executes inline (same flow as the CLI)."""
-        from approval.gate import approve_gateway_text_requests
+        from approval.answer_from import answer_there, is_from_channel
+        from approval.gate import approval_answered_in, approve_gateway_text_requests
         from approval import shared_chat
         redirected = shared_chat.answer(event, event.get_command_args().split(), approve=True)
         if redirected is not None:
@@ -1476,7 +1481,10 @@ class GatewaySlashCommandsMixin(
         choices = {_APPROVE_CHOICE_BY_ARG[a] for a in args if a in _APPROVE_CHOICE_BY_ARG}
         choice = "always" if "always" in choices else "session" if "session" in choices else "once"
         # Exactly the approvals the sender was checked against, never "the oldest" again.
-        count = approve_gateway_text_requests(session_key, choice, request_ids)
+        from_channel = is_from_channel(event)
+        if not from_channel and (where := next(filter(None, (approval_answered_in(session_key, rid) for rid in request_ids)), "")):
+            return answer_there(where)
+        count = approve_gateway_text_requests(session_key, choice, request_ids, from_channel=from_channel)
         if count is None:
             notice = t("gateway.exec_approval.text_prompt_deny_only")
             return f"⛔ (0/{len(request_ids)}) — {notice}" if len(request_ids) > 1 else notice

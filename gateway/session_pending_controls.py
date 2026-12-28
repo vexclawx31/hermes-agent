@@ -7,7 +7,8 @@ from copy import deepcopy
 
 from gateway.session_prompt_hooks import PromptTable
 from persistence.core.errors import AuthorityRefusal
-from approval.gate import list_gateway_approvals, resolve_gateway_approval
+from approval.answer_from import answer_there
+from approval.gate import approval_answered_in, list_gateway_approvals, resolve_gateway_approval
 
 
 class PendingControls:
@@ -30,6 +31,8 @@ class PendingControls:
                       'command': _redact_approval_command(data.get('command', '')),
                       'description': _redact_approval_command(data.get('description', '')),
                       'choices': choices}
+            if data.get('answer_in'):  # attached clients see the request; only its own chat may approve it
+                prompt['description'] = f"{prompt['description']} ({answer_there(data['answer_in'])})"
             if 'edit' in data:
                 prompt['edit'] = deepcopy(data['edit'])
                 prompt['choices'] = ['once', 'deny']
@@ -105,6 +108,9 @@ class PendingControls:
                 return {'status': 'resolved' if resolved else 'already_resolved', 'prompt_id': prompt_id}
             if not isinstance(response, dict) or set(response) != {'choice'} or response['choice'] not in prompt['choices']:
                 raise AuthorityRefusal('invalid_params')
+            where = approval_answered_in(route, prompt_id) if response['choice'] != 'deny' else ''
+            if where:
+                raise AuthorityRefusal('permission_denied', field='choice', detail=answer_there(where))
             # The tools lock arbitrates native taps versus attached responders;
             # an exact request ID can never consume the next FIFO approval.
             resolved = resolve_gateway_approval(route, response['choice'], request_id=prompt_id)

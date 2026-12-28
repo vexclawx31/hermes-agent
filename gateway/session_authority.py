@@ -29,6 +29,7 @@ from gateway.session_persistence import authority_persistence
 from gateway.session_producer_lifecycle import drop_producer_turn, mark_producer_admission
 from gateway.user_device_bridge import note_connection as note_device_connection
 from agent.stream_diag import TurnTrace, park_turn_trace
+from approval.answer_from import is_from_channel, protected_chat
 from hermes_cli.observability.shared_metrics_busy import busy_row_settled
 from persistence.authority.admissions import GateRefusal
 from persistence.authority.vocabulary import STEERING
@@ -839,6 +840,9 @@ class SessionAuthority:
             after_prepare(self.runner, event)
         if fingerprint := getattr(event, '_ingress_sha256', None):
             payload['native_text_v1']['ingress_sha256'] = fingerprint  # the delivery before a rewrite
+        # Only where ``approvals.answer_from: channel`` asks for it: every other row keeps its fingerprint.
+        if is_from_channel(event) and protected_chat(payload['native_text_v1']['route']):
+            payload['native_text_v1']['from_channel'] = True
         from gateway.session_moa_turn import stamp_moa_turn
         stamp_moa_turn(event, payload['native_text_v1'])
         self._require_admission_open()

@@ -107,6 +107,8 @@ class GatewayBusySessionMixin:
         pending_slot = getattr(adapter, "_pending_messages", None) if adapter is not None else None
         if pending_slot is None:
             return
+        if queued_event._from_channel is None:  # built here from a command: replaying it proves no channel
+            queued_event._from_channel = False
         if session_key in pending_slot:
             self._session_state(session_key).conversation.queued_events.append(queued_event)
         else:
@@ -1590,6 +1592,7 @@ class GatewayBusySessionMixin:
         on the transport's earlier release or a refusal. False: the in-process slot (no authority),
         and the caller answers with ``ack`` itself."""
         event._mute_exempt = True  # a slash command's own turn: commands pierce /mute
+        event._from_channel = command._from_channel is True  # whoever sent the command wrote this text
         if not self._command_turn_admitted(event, session_key):
             self._enqueue_fifo(session_key, event, adapter)
             return False

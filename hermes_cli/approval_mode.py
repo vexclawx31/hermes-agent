@@ -30,8 +30,9 @@ def _effective_mode() -> str:
     return _get_approval_mode()
 
 
-def run_approval_mode_command(requested_mode: Optional[str]) -> ApprovalModeResult:
-    """Inspect or persist ``approvals.mode`` through canonical config APIs."""
+def run_approval_mode_command(requested_mode: Optional[str], *, from_channel: bool = False) -> ApprovalModeResult:
+    """Inspect or persist ``approvals.mode`` through canonical config APIs. *from_channel*: a messaging channel
+    delivered the command; under ``approvals.answer_from: channel`` nothing else may loosen the mode."""
     current = _effective_mode()
     requested = (requested_mode or "").strip().lower()
 
@@ -39,6 +40,9 @@ def run_approval_mode_command(requested_mode: Optional[str]) -> ApprovalModeResu
         return ApprovalModeResult(True, current, False, f"Approval mode: {current} (persistent profile setting).")
     if requested not in VALID_APPROVAL_MODES:
         return ApprovalModeResult(False, current, False, "Usage: /approvals [manual|smart|off]")
+    from approval.answer_from import mode_refusal
+    if refusal := mode_refusal(current, requested, from_channel=from_channel):
+        return ApprovalModeResult(False, current, False, refusal)
 
     # set_config_value is the canonical managed-scope/write-safety chokepoint. It reports managed
     # policy through stderr + SystemExit, and the fail-closed write guard raises RuntimeError on an

@@ -21,7 +21,7 @@ from typing import Any, Iterable, Optional
 
 from utils import env_var_enabled, is_truthy_value
 from agent.i18n import t
-from approval import context as approval_context
+from approval import answer_from, context as approval_context
 from approval.context import (
     _get_session_platform, _is_cron_approval_context,
     _is_gateway_approval_context, _is_interactive_cli, _is_single_query_approval_context,
@@ -153,7 +153,7 @@ def resolve_gateway_approval(session_key: str, choice: str,
                              resolve_all: bool = False,
                              reason: Optional[str] = None,
                              request_id: Optional[str] = None,
-                             private_actor: Any = None) -> int:
+                             private_actor: Any = None, from_channel: bool = False) -> int:
     """Unblock waiting agent thread(s) from the gateway's /approve or /deny handler.
 
     *resolve_all* resolves every pending approval (``/approve all``); otherwise the oldest
@@ -163,6 +163,10 @@ def resolve_gateway_approval(session_key: str, choice: str,
     A request sent to one person's private chat (``entry.private``, approval.shared_chat) is answered one at
     a time, by its *request_id*, ``once`` or ``deny``, with that person as *private_actor*. Every other
     selection passes over it, whoever calls.
+
+    *from_channel* says that the answer came in through the chat's own channel. Under ``approvals.answer_from:
+    channel`` a messaging chat's request takes an approval from nowhere else (approval.answer_from); a refusal
+    counts from everywhere. Leave it out and the answer counts as another client's.
     """
     # Canonicalize where the answer is stored, not only in ``grant``: coalesced followers
     # (``choice == "once"`` covers only the leader) and the protected-write and elicitation
@@ -180,10 +184,12 @@ def resolve_gateway_approval(session_key: str, choice: str,
                     choice not in ("once", "deny") or not entry.private.is_actor(private_actor)
                     or (choice == "once" and (entry.card_deny_only or entry.text_deny_only))):
                 return 0  # also: nobody approves a command that was not shown to them whole
+            if not _may_settle(entry, choice, from_channel):
+                return 0
             queue.remove(entry)
             targets = [entry]
         else:
-            targets = [e for e in queue if e.private is None]
+            targets = [e for e in queue if e.private is None and _may_settle(e, choice, from_channel)]
             if not resolve_all:
                 targets = targets[:1]
             if not targets:
@@ -196,11 +202,24 @@ def resolve_gateway_approval(session_key: str, choice: str,
         # ``_drop_entry`` reads ``entry.result`` under this same lock after its deadline check, so a
         # choice acked to the client here can never be popped-and-lost as a timeout (#112548).
         for entry in targets:
-            entry.result = choice
+            # Under ``answer_from: channel`` a chat without a channel ("") cannot add to the permanent list.
+            entry.result = "once" if choice == "always" and entry.authority.get("answer_from") == "" else choice
             if reason:
                 entry.reason = reason
             entry.event.set()
     return len(targets)
+
+
+def _may_settle(entry, choice, from_channel: bool) -> bool:
+    """Whether this answer may end the request: any refusal, and an approval unless it must come from a channel."""
+    return choice == "deny" or from_channel or not entry.authority.get("answer_from")
+
+
+def approval_answered_in(session_key: str, request_id: Optional[str]) -> str:
+    """The platform whose channel alone may approve this pending request, '' when any client may."""
+    with _lock:
+        entry = _entry_for_request(session_key, request_id)
+        return (entry.authority.get("answer_from") or "") if entry is not None else ""
 
 
 def _entry_for_request(session_key: str, request_id: Optional[str]):
@@ -227,7 +246,8 @@ def restrict_gateway_approval_text_to_deny(session_key: str, request_id: Optiona
             entry.card_deny_only = entry.text_deny_only = True
 
 
-def approve_gateway_text_requests(session_key: str, choice: str, request_ids: list[str]) -> Optional[int]:
+def approve_gateway_text_requests(session_key: str, choice: str, request_ids: list[str], *,
+                                  from_channel: bool = False) -> Optional[int]:
     """Settle the authorized selection, or return None if it includes a Deny-only text prompt.
 
     Check the whole selection before settling any so an /approve all refusal is unambiguous.
@@ -237,13 +257,15 @@ def approve_gateway_text_requests(session_key: str, choice: str, request_ids: li
             entry = _entry_for_request(session_key, rid)
             if entry is not None and entry.text_deny_only:
                 return None
-        return sum(resolve_gateway_approval(session_key, choice, request_id=rid) for rid in request_ids)
+        return sum(resolve_gateway_approval(session_key, choice, request_id=rid, from_channel=from_channel)
+                   for rid in request_ids)
 
 
 def resolve_gateway_approval_card(session_key: str, choice: str, request_id: Optional[str], *,
                                   actor_id: Any = None, admin_ids: Any = (), extra: Any = None,
                                   admitted: bool = True, private_chat: Any = None) -> int:
-    """Resolve the approval a native button card was rendered for.
+    """Resolve the approval a native button card was rendered for. Only a channel adapter calls this, for a press its
+    platform delivered: the answer counts as the channel's own (``approvals.answer_from``).
 
     Only the card's own request can resolve: a card whose request already settled (timed out, answered
     by ``/approve``) resolves nothing instead of the next queued approval in the same session. A tap
@@ -265,14 +287,15 @@ def resolve_gateway_approval_card(session_key: str, choice: str, request_id: Opt
         if target is not None and target.private is not None:
             if not target.private.is_chat(private_chat):
                 return 0
-            return resolve_gateway_approval(session_key, choice, request_id=request_id, private_actor=actor_id)
+            return resolve_gateway_approval(session_key, choice, request_id=request_id, private_actor=actor_id,
+                                            from_channel=True)
         if target is not None and actor_id is not None:
             from gateway.approval_actor import may_answer
             from gateway.approval_actor import approval_commands
             if not may_answer(target.authority, actor_id, admin_ids, extra, approval_commands(choice),
                               admitted=admitted):
                 return 0
-        return resolve_gateway_approval(session_key, choice, request_id=request_id)
+        return resolve_gateway_approval(session_key, choice, request_id=request_id, from_channel=True)
 
 
 def withdraw_gateway_approval(session_key: str, request_id: str, cause: str) -> bool:
@@ -1165,7 +1188,9 @@ def _ask_human(spec: _GateSpec, *, command: str, description: str,
     # always grant on its key would wave through every later command that trips the scan budget.
     # A manual-only class (an osascript program that can discard unsaved work) is one run too.
     one_shot = smart_denied or manual_only or _SCAN_INCOMPLETE_DESCRIPTION in pattern_keys
-    allow_permanent = not one_shot
+    # The panel and a transport prove no channel, so under ``answer_from: channel`` they cannot give a permanent grant.
+    allow_permanent = not one_shot and not answer_from.channel_only()
+    protected = answer_from.protected_turn(session_key)
 
     def deny(template: str, outcome: str, **fmt) -> dict:
         breaker = ""
@@ -1197,7 +1222,8 @@ def _ask_human(spec: _GateSpec, *, command: str, description: str,
         return _approved()
 
     restricted = approval_context._in_restricted_shared_chat()
-    if spec.transport and not restricted:  # a transport knows neither the private chat nor who may answer
+    # A transport knows neither the private chat nor who may answer, and is not the chat's own channel.
+    if spec.transport and not restricted and not protected:
         attempt = _present_with_selected_transport(
             command=command, description=description, pattern_key=pattern_key, pattern_keys=pattern_keys,
             session_key=session_key, allow_session=not one_shot, allow_permanent=allow_permanent,
@@ -1210,7 +1236,7 @@ def _ask_human(spec: _GateSpec, *, command: str, description: str,
             if choice == "deny":
                 _record_denial(session_key)
                 return deny(spec.transport_denied, "denied")
-            return grant(choice)
+            return grant(answer_from.without_channel(choice))
 
     # Gateway/async approval: block the agent thread until /approve or /deny, mirroring the CLI's synchronous input()
     # flow. The agent never sees "approval_required" here — it gets output or a definitive BLOCKED.
@@ -1279,6 +1305,9 @@ def _ask_human(spec: _GateSpec, *, command: str, description: str,
                 one_shot=one_shot,
             )
 
+    if protected:  # the local panel is not this chat's channel: nobody here may answer
+        return _denied(spec.notify_failed, pattern_key=pattern_key, description=description,
+                       outcome="notify_failed", noun=spec.noun)
     # CLI interactive: single combined prompt, wrapped in the pre/post plugin hooks.
     prompt_command, prompt_description = command, description
     if spec.redact_cli:
@@ -1304,7 +1333,7 @@ def _ask_human(spec: _GateSpec, *, command: str, description: str,
         # No _record_denial(): the breaker counts consecutive guardian LLM
         # DENY verdicts, not deliberate human denials.
         return deny(spec.cli_denied, "denied")
-    return grant(choice)
+    return grant(answer_from.without_channel(choice))
 
 
 def _presence(approval_callback=None) -> tuple:

@@ -3810,6 +3810,9 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         """Process an incoming message; returns quickly by spawning a background
         task so new messages (and interrupts) can arrive while an agent runs."""
         event._gateway_accepted = False
+        if event._from_channel is None:  # decided once: a replay or a queued command's turn keeps its verdict
+            from gateway.session_context import event_has_no_human_sender
+            event._from_channel = not event_has_no_human_sender(event) and event_plugin_author(event) is None
         if not self._message_handler:
             # No handler = every inbound silently discarded on an adapter that still polls and sends;
             # say so once per adapter (#102260).

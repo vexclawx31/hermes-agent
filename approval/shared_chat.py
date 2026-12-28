@@ -22,6 +22,8 @@ import re
 from dataclasses import dataclass
 from typing import Any, Iterable, NamedTuple, Optional
 
+from approval.answer_from import answer_there, is_from_channel
+
 logger = logging.getLogger(__name__)
 
 NEUTRAL_LINE = "I need your OK for a step. I've sent you the details privately."
@@ -331,7 +333,10 @@ def _answer(event: Any, own_key: str, words: list[str], approve: bool) -> Option
     if word in waiting and (len(words) == 1 or not approve):
         session_key, request_id, _ = waiting[word]
         count = gate.resolve_gateway_approval(session_key, "once" if approve else "deny", request_id=request_id,
-                                              private_actor=getattr(source, "user_id", None))
+                                              private_actor=getattr(source, "user_id", None),
+                                              from_channel=is_from_channel(event))
+        if not count and (where := gate.approval_answered_in(session_key, request_id)) and not is_from_channel(event):
+            return f"{answer_there(where)} Nothing was changed."
         if not count:
             return f"The request could not be shown in full, so it can only be refused: `/deny {word}`. Nothing was changed."
         logger.info("redirected approval answered: %s (request_id=%s)", verb, request_id)
