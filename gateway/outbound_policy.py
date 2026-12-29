@@ -111,11 +111,13 @@ def authorize_outbound(
     cron_job_id: Optional[str] = None,
     cron_target: Optional[str] = None,
     config: Optional[dict] = None,
+    facts: Optional[dict] = None,
 ) -> Optional[str]:
     """None when the send may proceed, else the refusal text to return to the caller.
 
     ``stage`` is ``"target"`` for a raw target before any resolution (a Slack user target must be refused before
-    user->DM resolution opens a conversation) and ``"resolved"`` for the final destination.
+    user->DM resolution opens a conversation) and ``"resolved"`` for the final destination. *facts* receives what an
+    allowing policy says about the channel (``channel: {"name", "shared_outside"}``, optional); no fact means unknown.
     """
     platform_name = str(platform_name or "").strip().lower()  # cron keeps the case the user typed
     mode = policy_mode(platform_name, config)
@@ -141,6 +143,9 @@ def authorize_outbound(
         elif refusal is not None:
             problem = str(refusal.get("reason") or "refused by the outbound policy")[:300]
     if problem is None:
+        if facts is not None:
+            for answer in answers:
+                facts.update(answer["channel"] if isinstance(answer.get("channel"), dict) else {})
         return None
     logger.warning(
         "outbound policy %s: %s to %s:%s%s (path=%s stage=%s job=%s text_sha=%s): %s",

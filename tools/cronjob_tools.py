@@ -65,7 +65,7 @@ from cron.job_args import (
     _validate_cron_script_path)
 from cron.inbox import default_deliver as _inbox_default_deliver
 from cron.inbox import script_job_error as _inbox_script_job_error
-from cron import scheduler_preflight, scheduler_provider
+from cron import report_only, scheduler_preflight, scheduler_provider
 from agent.subagents.config import _get_max_async_children
 from tools.registry import registry, tool_error
 
@@ -1158,6 +1158,8 @@ def cronjob(
     a = dict(locals())
     try:
         normalized = (action or "").strip().lower()
+        if report_only.applies():
+            return report_only.create(normalized, a, _action_create)
         handler = _JOBLESS_ACTIONS.get(normalized)
         if handler is not None:
             return handler(a)
