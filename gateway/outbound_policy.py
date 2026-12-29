@@ -44,7 +44,7 @@ logger = logging.getLogger(__name__)
 
 HOOK = "authorize_outbound_send"
 MODES = ("audit", "enforce")
-COMMAND_CHAT_ENV = "HERMES_COMMAND_CHAT"  # the chat platform an ``execute_code`` script was started from
+COMMAND_CHAT_ENV = "HERMES_COMMAND_CHAT"  # the chat an ``execute_code`` script was started from or a running job was made in
 
 
 def profile_config() -> Any:
@@ -68,7 +68,7 @@ def read_only_chat_refusal(config: Optional[dict] = None, action: str = "send me
     chat may. A config without a readable copy, a section that isn't a mapping or a value that isn't a list of names refuses in every
     chat."""
     from gateway.session_context import get_session_env
-    chat = (get_session_env("HERMES_SESSION_PLATFORM", "") or os.getenv(COMMAND_CHAT_ENV, "")).strip().lower()
+    chat = (get_session_env("HERMES_SESSION_PLATFORM", "") or get_session_env(COMMAND_CHAT_ENV, "")).strip().lower()
     if not chat:
         return None
     try:

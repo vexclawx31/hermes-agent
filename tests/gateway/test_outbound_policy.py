@@ -2,6 +2,8 @@
 
 import asyncio
 import json
+from pathlib import Path
+import shlex
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -9,6 +11,7 @@ from unittest.mock import patch
 
 import pytest
 
+from cron.scheduler_run_scope import _CronRunScope
 from gateway.config import Platform
 from gateway import outbound_policy as op
 from gateway.outbound.send import send_message_tool
@@ -16,6 +19,7 @@ from gateway.platform_registry import PlatformEntry, platform_registry
 from gateway.session_context import clear_session_vars, set_session_vars
 from hermes_cli.console_engine import ConsoleCommandError, _cron_pause, _cron_resume, _cron_run
 from hermes_cli.cron import cron_command
+from hermes_constants import get_hermes_home
 from tools.code_execution_env import _build_child_env
 
 SLACK_CHANNEL = "C0123456789"
@@ -424,6 +428,38 @@ def test_a_script_that_execute_code_starts_knows_its_chat(chat, sends, tmp_path,
     assert child.returncode == 0, child.stderr
     assert (child.stdout.strip() == "handled") is sends
     assert ("can't send messages" in child.stdout) is not sends
+
+
+_ONE_COMMAND = "from gateway.outbound_policy import read_only_chat_refusal as asked; print(asked() or 'may send')"
+
+
+@pytest.fixture
+def one_shell(tmp_path):
+    from terminal_backends.local import LocalEnvironment
+    shell = LocalEnvironment(cwd=str(tmp_path), timeout=60)
+    shell.init_session()
+    yield shell
+    shell.cleanup()
+
+
+@pytest.mark.platforms("posix")
+def test_a_running_job_keeps_the_limits_of_the_chat_it_was_made_in(tmp_path, one_shell):
+    """In the scheduler's process, in its shell's commands and in its scripts. One shell serves all jobs, so none may inherit another's."""
+    (get_hermes_home() / "config.yaml").write_text(json.dumps({"outbound_policy": {"read_only_from": ["canvas"]}}))
+    root = str(Path(op.__file__).parents[1])
+    for made_in, sends in (("canvas", False), ("slack", True), ("canvas", False), (None, True)):
+        scope = _CronRunScope({"id": "j", "origin": made_in and {"platform": made_in, "chat_id": "home"}}, "j", "run")
+        scope.enter()
+        try:
+            here = op.read_only_chat_refusal()
+            command = one_shell.execute(f"cd {shlex.quote(root)} && {shlex.quote(sys.executable)} -c {shlex.quote(_ONE_COMMAND)}")["output"]
+            env = _build_child_env(rpc_endpoint="unused", rpc_token="unused", tmpdir=str(tmp_path), child_python=sys.executable)
+        finally:
+            scope.exit()
+        script = subprocess.run([sys.executable, "-c", _ONE_COMMAND], env=env, cwd=root, capture_output=True, text=True, timeout=60, check=True).stdout
+        assert (here is None) is sends
+        assert ("may send" in command, "may send" in script) == (sends, sends), (made_in, command, script)
+    assert op.read_only_chat_refusal() is None  # Nothing is left behind.
 
 
 def test_a_script_does_not_take_itself_for_the_chat(tmp_path):

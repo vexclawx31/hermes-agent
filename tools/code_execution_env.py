@@ -154,7 +154,7 @@ def _build_child_env(*, rpc_endpoint: str, rpc_token: str, tmpdir: str,
     mark_turn_child_env(child_env)
     # Which chat platform this turn belongs to: ``outbound_policy.read_only_from`` must hold for a Hermes command that a
     # script starts, too. Under a name of its own, so nothing else in the child takes itself for the chat.
-    if chat_platform := get_session_env("HERMES_SESSION_PLATFORM", ""):
+    if chat_platform := get_session_env("HERMES_SESSION_PLATFORM", "") or get_session_env(COMMAND_CHAT_ENV, ""):
         child_env[COMMAND_CHAT_ENV] = chat_platform
     child_env["HERMES_RPC_SOCKET"] = rpc_endpoint
     child_env["HERMES_RPC_TOKEN"] = rpc_token
