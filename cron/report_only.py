@@ -10,10 +10,10 @@ and from each other, and the agent writes the report when the job runs. A job to
 sentence, an hour later at the earliest. After downtime the scheduler may catch up a missed run shortly before the next one.
 
 The channel is checked by the same outbound policy as at delivery (``gateway.outbound_policy``), which must be on
-``enforce`` for its platform. The policy plugin may add ``channel: {"name", "shared_outside"}`` to its answer. A channel
-that isn't positively known to stay inside the organization is used only after the person has written again since
-the agent was told to ask, and one such answer is for one attempt. The code sees that they wrote, not what they meant. What the person wrote comes from
-``gateway.typed_words``, never from the stored conversation, whose user rows hold other text as well.
+``enforce`` for its platform. The policy plugin may add ``channel: {"name", "shared_outside"}`` to its answer. Reports go
+only where that says the channel stays inside the organization, when the job is made and again at each delivery: whom the
+report would reach is not for the agent to judge. What the person wrote comes from ``gateway.typed_words``, never from the
+stored conversation, whose user rows hold other text as well.
 """
 
 from __future__ import annotations
@@ -45,9 +45,7 @@ _CHANNEL_TYPES = frozenset({"channel", "private", "group"})
 
 
 class _Refused(Exception):
-    def __init__(self, text: str, **extra: Any) -> None:
-        super().__init__(text)
-        self.extra = extra
+    pass
 
 
 def applies() -> bool:
@@ -76,7 +74,7 @@ def create(action: str, args: dict[str, Any], store: Callable[[dict[str, Any]], 
     try:
         channel = _checked(action, args)
     except _Refused as refused:
-        return tool_error(f"{refused} No job was created or changed.", success=False, **refused.extra)
+        return tool_error(f"{refused} No job was created or changed.", success=False)
     answer = store({**args, "deliver": f"{channel['platform']}:{channel['id']}"})
     result = json.loads(answer)
     if not result.get("success"):
@@ -104,16 +102,19 @@ def _checked(action: str, args: dict[str, Any]) -> dict[str, Any]:
     if not any(_names_channel(text, channel) for text in typed_words.by(_session_key(), person)):
         raise _Refused(f"The person hasn't named #{channel['name']} themselves in this conversation. Ask them which channel; "
                        "they should write it with # or paste its link, in a message without an attachment.")
-    facts = _ask_policy(platform, channel)
-    shared = facts.get("shared_outside")
-    channel["shared_outside"] = shared if isinstance(shared, bool) else None
-    if channel["shared_outside"] is not False and not typed_words.take_answer(_session_key(), person, channel["id"]):
-        typed_words.told(_session_key(), channel["id"])
-        why = "is shared with people outside the organization" if shared is True else "may be shared with people outside the organization (that couldn't be checked)"
-        raise _Refused(f"#{channel['name']} {why}. Tell the person so in your reply, not in a question dialog, and "
-                       "ask whether the report should go there. Call this again only after they have written yes.",
-                       needs_confirmation_for=channel["id"])
+    if _ask_policy(platform, channel).get("shared_outside") is not False:
+        raise _Refused(f"#{channel['name']} is shared outside the organization, or that couldn't be checked, so a report from "
+                       f"this chat can't go there; the person can ask for it in {platform.title()} itself.")
     return channel
+
+
+def refusal_at_delivery(job: dict[str, Any], facts: dict[str, Any]) -> str | None:
+    """Why the report of a job made in such a chat may not go out now, given what the policy said about the channel."""
+    made_in = str(job.get("made_in") or "")
+    if not made_in or made_in in _NOT_CHATS or facts.get("shared_outside") is False or not listed(made_in):
+        return None
+    return ("not sent: the channel is shared outside the organization, or that couldn't be checked, and jobs made in "
+            f"{made_in} may only report inside it")
 
 
 def _session_key() -> str:
