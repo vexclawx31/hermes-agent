@@ -81,19 +81,25 @@ def read_only_chat_refusal(config: Optional[dict] = None, action: str = "send me
 
 
 def canonical_platform(name: Any) -> str:
-    """The one form of a platform's name. A target or a setting may also use the plugin's manifest name
-    (``slack-platform``), which the core resolves to the same platform."""
+    """The one form of a platform's name: the platform it resolves to. A name that doesn't resolve may still be the
+    manifest name of a plugin that isn't loaded in this process (``canvas-platform``), so it loses that suffix."""
     from gateway.config import platform_value  # health: allow PLC0415 -- 0.3 s for `hermes cron`, which imports this module
-    return platform_value(name).removesuffix("-platform")
+    name = platform_value(name)
+    while not _is_known(name) and name.endswith("-platform"):
+        name = platform_value(name.removesuffix("-platform"))
+    return known.value if (known := _platform(name)) else name
 
 
-def _is_known(platform_name: str) -> bool:
+def _platform(name: str) -> Any:
     from gateway.config import Platform  # health: allow PLC0415 -- as in canonical_platform
     try:
-        Platform(platform_name)
+        return Platform(name)
     except ValueError:
-        return False
-    return True
+        return None
+
+
+def _is_known(name: str) -> bool:
+    return _platform(name) is not None
 
 
 def policy_mode(platform_name: str, config: Optional[dict] = None) -> Optional[str]:
@@ -143,7 +149,7 @@ def authorize_outbound(
     mode = policy_mode(platform_name, config)
     if mode is None:
         return None
-    if not _is_known(platform_name):
+    if mode == "enforce" and not _is_known(platform_name):
         logger.warning("outbound policy refused: %s to the unknown platform %r", action, asked)
         return f"Refusing to send to {asked}: unknown platform, and an outbound policy is enforced"
     problem: Optional[str] = None
