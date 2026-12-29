@@ -1150,6 +1150,19 @@ def _human_decision(spec: _GateSpec, *, description: str, pattern_key: str, **as
     return _ask_human(spec, description=description, pattern_key=pattern_key, **ask)
 
 
+def _ask_transport(spec: _GateSpec, grant, deny, **request) -> Optional[dict]:
+    """The selected transport's verdict on *request*, None when it gave none and the gate asks the usual way."""
+    attempt = _present_with_selected_transport(**request)
+    choice, denied = _transport_choice(
+        attempt, pattern_key=request["pattern_key"], description=request["description"])
+    if denied is not None or choice is None:
+        return denied
+    if choice == "deny":
+        _record_denial(request["session_key"])
+        return deny(spec.transport_denied, "denied")
+    return grant(answer_from.without_channel(choice))
+
+
 def _ask_human(spec: _GateSpec, *, command: str, description: str,
                pattern_key: str, pattern_keys: list[str],
                session_key: str, approval_callback, is_cli: bool, is_gateway: bool,
@@ -1224,19 +1237,14 @@ def _ask_human(spec: _GateSpec, *, command: str, description: str,
     restricted = approval_context._in_restricted_shared_chat()
     # A transport knows neither the private chat nor who may answer, and is not the chat's own channel.
     if spec.transport and not restricted and not protected:
-        attempt = _present_with_selected_transport(
+        answered = _ask_transport(
+            spec, grant, deny,
             command=command, description=description, pattern_key=pattern_key, pattern_keys=pattern_keys,
             session_key=session_key, allow_session=not one_shot, allow_permanent=allow_permanent,
             surface=approval_context.gateway_approval_surface() if (is_gateway or is_ask) else "cli",
         )
-        choice, denied = _transport_choice(attempt, pattern_key=pattern_key, description=description)
-        if denied is not None:
-            return denied
-        if choice is not None:
-            if choice == "deny":
-                _record_denial(session_key)
-                return deny(spec.transport_denied, "denied")
-            return grant(answer_from.without_channel(choice))
+        if answered is not None:
+            return answered
 
     # Gateway/async approval: block the agent thread until /approve or /deny, mirroring the CLI's synchronous input()
     # flow. The agent never sees "approval_required" here — it gets output or a definitive BLOCKED.
