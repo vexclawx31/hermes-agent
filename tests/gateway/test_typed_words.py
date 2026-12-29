@@ -9,6 +9,15 @@ from tests.gateway.test_approvals_answer_from_channel import KEY, PERSON, gatewa
 
 
 @pytest.mark.asyncio
+async def test_a_failure_here_never_loses_the_message(tmp_path, monkeypatch):
+    def broken(*_args):
+        raise RuntimeError("made up")
+    monkeypatch.setattr(typed_words, "_note", broken)
+    async with gateway(tmp_path, monkeypatch) as chat:
+        await chat.person("/status")  # Raises if the adapter does.
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("platforms, kept", [(["telegram"], ["/status #team-x"]), ([], [])])
 async def test_the_persons_text_is_kept_and_another_clients_is_not(tmp_path, monkeypatch, platforms, kept):
     monkeypatch.setattr(typed_words, "_chats", type(typed_words._chats)())

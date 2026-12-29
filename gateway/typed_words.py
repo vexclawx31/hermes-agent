@@ -8,11 +8,14 @@ submits into the chat, messages with attachments and turns the gateway made itse
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 _MESSAGES, _CHARS, _CHATS = 50, 4000, 200
 # Commands after which the chat holds another conversation, or no longer that message.
@@ -39,6 +42,13 @@ def _chat(session_key: str) -> _Chat:
 
 def note(session_key: str, event: Any) -> None:
     """The adapter calls this for each message its channel delivered, before anything changes the text."""
+    try:
+        _note(session_key, event)
+    except Exception:  # The message itself must still arrive; what isn't kept can only lead to a refusal.
+        logger.exception("typed words: a message wasn't kept")
+
+
+def _note(session_key: str, event: Any) -> None:
     from cron.report_only import listed  # That module reads from this one.
     if not listed(event.source.platform.value):
         return
@@ -67,16 +77,14 @@ def told(session_key: str, about: str) -> None:
         _chat(session_key).told[about] = time.time()
 
 
-def answered(session_key: str, person: str, about: str) -> bool:
-    """Whether *person* has written since the last ``told`` that nothing has used up. What they meant is not judged."""
+def take_answer(session_key: str, person: str, about: str) -> bool:
+    """Whether *person* has written since the last ``told``; that answer is then used up. What they meant is not judged,
+    nor whether they had already seen the agent's question: a message sent while its turn was still running counts."""
     with _lock:
         chat = _chats.get(session_key)
         if chat is None or (since := chat.told.get(about)) is None:
             return False
-        return any(when > since and who == person for when, who, _text in chat.messages)
-
-
-def use_up(session_key: str, about: str) -> None:
-    with _lock:
-        if chat := _chats.get(session_key):
-            chat.told.pop(about, None)
+        if not any(when > since and who == person for when, who, _text in chat.messages):
+            return False
+        del chat.told[about]
+        return True

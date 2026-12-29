@@ -12,7 +12,7 @@ sentence, an hour later at the earliest. After downtime the scheduler may catch 
 The channel is checked by the same outbound policy as at delivery (``gateway.outbound_policy``), which must be on
 ``enforce`` for its platform. The policy plugin may add ``channel: {"name", "shared_outside"}`` to its answer. A channel
 that isn't positively known to stay inside the organization is used only after the person has written again since
-the agent was told to ask. The code sees that they wrote, not what they meant. What the person wrote comes from
+the agent was told to ask, and one such answer is for one attempt. The code sees that they wrote, not what they meant. What the person wrote comes from
 ``gateway.typed_words``, never from the stored conversation, whose user rows hold other text as well.
 """
 
@@ -29,7 +29,7 @@ from cron.job_args import _changer_from_context
 from cron.jobs import compute_next_run, parse_schedule
 from gateway import typed_words
 from gateway.channel_directory import load_directory
-from gateway.outbound_policy import authorize_outbound, policy_mode, profile_config
+from gateway.outbound_policy import authorize_outbound, canonical_platform, policy_mode, profile_config
 from gateway.session_context import bound_session_env
 from tools.registry import tool_error
 
@@ -64,7 +64,7 @@ def listed(platform: str) -> bool:
         if names is None:
             return False
         if isinstance(section, dict) and isinstance(names, list) and all(isinstance(n, str) and n.strip() for n in names):
-            return platform.strip().lower() in {name.strip().lower() for name in names}
+            return canonical_platform(platform) in {canonical_platform(name) for name in names}
         logger.warning("cron.reports_only_from is malformed: every chat may only schedule reports")
     except Exception:
         logger.exception("cron.reports_only_from can't be read: every chat may only schedule reports")
@@ -81,7 +81,6 @@ def create(action: str, args: dict[str, Any], store: Callable[[dict[str, Any]], 
     result = json.loads(answer)
     if not result.get("success"):
         return answer
-    typed_words.use_up(_session_key(), channel["id"])  # One confirmation is for one job.
     return json.dumps({**result, "report_channel": channel, "tell_the_person":
                        f"Repeat the channel (#{channel['name']}) and the schedule. From this chat the job can't be changed "
                        "or removed; that works from another chat."}, indent=2)
@@ -108,7 +107,7 @@ def _checked(action: str, args: dict[str, Any]) -> dict[str, Any]:
     facts = _ask_policy(platform, channel)
     shared = facts.get("shared_outside")
     channel["shared_outside"] = shared if isinstance(shared, bool) else None
-    if channel["shared_outside"] is not False and not typed_words.answered(_session_key(), person, channel["id"]):
+    if channel["shared_outside"] is not False and not typed_words.take_answer(_session_key(), person, channel["id"]):
         typed_words.told(_session_key(), channel["id"])
         why = "is shared with people outside the organization" if shared is True else "may be shared with people outside the organization (that couldn't be checked)"
         raise _Refused(f"#{channel['name']} {why}. Tell the person so in your reply, not in a question dialog, and "
@@ -149,7 +148,7 @@ def _target(deliver: Any) -> tuple[str, str]:
     wanted = wanted.strip()
     if not platform or not wanted or re.search(r"[,:\s]", wanted):
         raise _Refused("Name exactly one channel in deliver, such as 'slack:#team'. No thread, no list, no default.")
-    platform = platform.strip().lower()
+    platform = canonical_platform(platform)
     if policy_mode(platform) != "enforce":
         raise _Refused(f"Reports to {platform} aren't possible from this chat, because no outbound policy is enforced for it.")
     return platform, wanted

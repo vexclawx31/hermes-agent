@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 import hermes_time
+from cron import scheduler
 from cron.jobs import create_job, get_job, list_jobs
 from gateway import typed_words
 from gateway.config import Platform
@@ -186,6 +187,30 @@ def test_a_channel_shared_outside_needs_another_message(chat, fact):
     assert chat.create()["success"]
     assert chat.create(name="x" * 200_000)["success"] is False  # One confirmation is for one job.
     assert len(list_jobs()) == 1
+
+
+def test_two_jobs_at_once_do_not_share_one_confirmation(chat, monkeypatch):
+    chat.slack[TEAM]["channel"]["shared_outside"] = True
+    chat.says("post it to #team-x")
+    chat.create()
+    chat.says("yes")
+    second, store = [], scheduler.create_job_with_scheduler_registration
+
+    def while_storing(*args, **kwargs):
+        monkeypatch.setattr(scheduler, "create_job_with_scheduler_registration", store)
+        second.append(chat.create())
+        return store(*args, **kwargs)
+
+    monkeypatch.setattr(scheduler, "create_job_with_scheduler_registration", while_storing)
+    assert chat.create()["success"]
+    assert second[0]["needs_confirmation_for"] == TEAM and len(list_jobs()) == 1
+
+
+def test_the_list_takes_any_spelling_of_the_platform(chat):
+    chat.config["cron"]["reports_only_from"] = ["Canvas-Platform"]
+    chat.says("post it to #team-x")
+    assert "only be created" in chat.tool(action="list")["error"]
+    assert get_job(chat.create(deliver="slack-platform:#team-x")["job_id"])["deliver"] == f"slack:{TEAM}"
 
 
 def test_a_confirmation_counts_only_for_its_channel(chat):
