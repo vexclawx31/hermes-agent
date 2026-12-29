@@ -1,9 +1,11 @@
 """``cron.reports_only_from``: from a listed chat only reports to a channel the person named can be scheduled.
 The message event, the job store and the job tool are real; Slack's answer is played."""
 
-import json
+import asyncio
 from datetime import datetime, timedelta
+import json
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -11,7 +13,7 @@ import hermes_time
 from cron import scheduler
 from cron.jobs import create_job, get_job, list_jobs
 from gateway import typed_words
-from gateway.config import Platform
+from gateway.config import Platform, PlatformConfig
 from gateway.platforms.event import MessageEvent
 from gateway.session import SessionSource
 from gateway.session_context import clear_session_vars, set_session_vars
@@ -173,37 +175,38 @@ def test_a_direct_message_or_a_thread_is_no_channel(chat, entry):
     assert "No channel is" in chat.create(deliver="slack:jo-smith")["error"]
 
 
-@pytest.mark.parametrize("fact", [{"shared_outside": True}, {}, {"shared_outside": None}, {"shared_outside": "no"}])
-def test_a_channel_shared_outside_needs_another_message(chat, fact):
+SHARED = [{"shared_outside": True}, {}, {"shared_outside": None}, {"shared_outside": "no"}]
+
+
+@pytest.mark.parametrize("fact", SHARED)
+def test_only_a_channel_known_to_be_internal(chat, fact):
     chat.slack[TEAM]["channel"] = {"name": "team-x", **fact}
     chat.says("post it to #team-x")
-    asked = chat.create()
-    assert asked["needs_confirmation_for"] == TEAM and "outside the organization" in asked["error"]
-    assert chat.create()["success"] is False  # Trying again without the person changes nothing.
-    chat.says("Task finished", channel=False)
-    chat.says("Written before the question", _received_at=1.0)
-    assert chat.create()["success"] is False
-    chat.says("Yes, go ahead.")
-    assert chat.create()["success"]
-    assert chat.create(name="x" * 200_000)["success"] is False  # One confirmation is for one job.
-    assert len(list_jobs()) == 1
+    for _ in range(2):
+        refused = chat.create()
+        assert refused["success"] is False and "ask for it in Slack itself" in refused["error"]
+        chat.says("Yes, go ahead.")  # Writing again changes nothing.
+    assert list_jobs() == []
 
 
-def test_two_jobs_at_once_do_not_share_one_confirmation(chat, monkeypatch):
-    chat.slack[TEAM]["channel"]["shared_outside"] = True
-    chat.says("post it to #team-x")
-    chat.create()
-    chat.says("yes")
-    second, store = [], scheduler.create_job_with_scheduler_registration
+@pytest.mark.parametrize("fact, listed, made_in, sent", [
+    ({"shared_outside": False}, ["canvas"], "canvas", True), *((fact, ["canvas"], "canvas", False) for fact in SHARED),
+    ({"shared_outside": True}, ["canvas"], "slack", True), ({"shared_outside": True}, ["canvas"], None, True),
+    ({"shared_outside": True}, [], "canvas", True), ({"shared_outside": True}, "canvas", "slack", False)])
+def test_the_channel_is_checked_again_at_delivery(chat, fact, listed, made_in, sent):
+    chat.slack[TEAM]["channel"] = {"name": "team-x", **fact}
+    chat.config["cron"]["reports_only_from"] = listed
+    adapter = AsyncMock()
+    adapter.send.return_value = SimpleNamespace(success=True, message_id="1", raw_response=None)
+    job = {"id": "j", "name": "Report", "deliver": f"slack:{TEAM}", "origin": None, "made_in": made_in}
 
-    def while_storing(*args, **kwargs):
-        monkeypatch.setattr(scheduler, "create_job_with_scheduler_registration", store)
-        second.append(chat.create())
-        return store(*args, **kwargs)
-
-    monkeypatch.setattr(scheduler, "create_job_with_scheduler_registration", while_storing)
-    assert chat.create()["success"]
-    assert second[0]["needs_confirmation_for"] == TEAM and len(list_jobs()) == 1
+    async def deliver():
+        return await asyncio.to_thread(scheduler._deliver_result, job, "Three open steps.", adapters={Platform.SLACK: adapter},
+                                       loop=asyncio.get_running_loop())
+    settings = SimpleNamespace(platforms={Platform.SLACK: PlatformConfig(enabled=True)})
+    with patch("gateway.config.load_gateway_config", return_value=settings):
+        error = asyncio.run(deliver())
+    assert adapter.send.called is sent and ("may only report inside" in (error or "")) is not sent, error
 
 
 def test_the_list_takes_any_spelling_of_the_platform(chat):
@@ -211,15 +214,6 @@ def test_the_list_takes_any_spelling_of_the_platform(chat):
     chat.says("post it to #team-x")
     assert "only be created" in chat.tool(action="list")["error"]
     assert get_job(chat.create(deliver="slack-platform:#team-x")["job_id"])["deliver"] == f"slack:{TEAM}"
-
-
-def test_a_confirmation_counts_only_for_its_channel(chat):
-    chat.slack[TEAM]["channel"]["shared_outside"] = chat.slack[OTHER]["channel"]["shared_outside"] = True
-    chat.says("post it to #team-x or #team-x-other")
-    chat.create()
-    chat.says("yes")
-    assert chat.create(deliver="slack:#team-x-other")["success"] is False
-    assert chat.create()["success"]
 
 
 def test_slacks_answer_decides(chat):

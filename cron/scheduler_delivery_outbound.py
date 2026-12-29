@@ -12,13 +12,17 @@ logger = logging.getLogger("cron.scheduler")
 
 def authorize_cron_send(job: dict, target: dict, platform_name: str, chat_id: Any, thread_id: Any, text: Any) -> Optional[str]:
     """The outbound policy's refusal for a cron send, or None (``gateway.outbound_policy``). The scheduler binds
-    the job and its configured target, so no caller can claim the cron path."""
+    the job and its configured target, so no caller can claim the cron path. A job made in a chat that may only
+    schedule reports also needs a channel known to stay inside the organization (``cron.report_only``)."""
+    from cron.report_only import refusal_at_delivery
     from gateway.outbound_policy import authorize_outbound, canonical_platform
     platform_name = canonical_platform(platform_name)
-    return authorize_outbound(
+    facts: dict[str, Any] = {}
+    refusal = authorize_outbound(
         platform_name, action="send", chat_id=chat_id, thread_id=thread_id, text=text, path="cron",
         cron_job_id=str(job.get("id") or ""),
-        cron_target=f"{target.get('_resolved_from') or 'explicit'}:{platform_name}:{chat_id}")
+        cron_target=f"{target.get('_resolved_from') or 'explicit'}:{platform_name}:{chat_id}", facts=facts)
+    return refusal or refusal_at_delivery(job, facts)
 
 
 def _open_continuable_cron_thread(job: dict, adapter, chat_id: str, loop) -> Optional[str]:
