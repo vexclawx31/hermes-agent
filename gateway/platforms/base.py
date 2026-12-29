@@ -427,7 +427,7 @@ from typing import TYPE_CHECKING, Dict, List, Optional, Any, Callable, Awaitable
 
 if (_checkout_root := str(Path(__file__).resolve().parents[2])) not in sys.path:
     sys.path.append(_checkout_root)  # append, never prepend: never shadow same-named installed packages
-from gateway import typed_words
+from gateway import session_context, typed_words
 from gateway.config import Platform, PlatformConfig
 from gateway.platform_registry import registered_trait as _registered_trait
 from gateway.platforms.helpers import (
@@ -3810,11 +3810,9 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
 
     @staticmethod
     def _note_channel(event: MessageEvent) -> None:
-        """This adapter delivered *event*: a person's message proves the chat's channel (``approval.answer_from``).
-        Decided once: a replay or a queued command's turn keeps its verdict."""
+        """A person's message proves the chat's channel (``approval.answer_from``). Decided once; a replay keeps its verdict."""
         if event._from_channel is None:
-            from gateway.session_context import event_has_no_human_sender
-            event._from_channel = not event_has_no_human_sender(event) and event_plugin_author(event) is None
+            event._from_channel = not session_context.event_has_no_human_sender(event) and event_plugin_author(event) is None
 
     async def handle_message(self, event: MessageEvent) -> None:
         """Process an incoming message; returns quickly by spawning a background

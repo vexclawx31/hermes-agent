@@ -44,13 +44,19 @@ MODES = ("audit", "enforce")
 COMMAND_CHAT_ENV = "HERMES_COMMAND_CHAT"  # the chat platform an ``execute_code`` script was started from
 
 
+def profile_config() -> Any:
+    """The profile's config; raises when nothing of the file could be read, neither now nor from its last readable copy."""
+    from hermes_cli.config import load_config_readonly
+    config: Any = load_config_readonly()
+    if getattr(config, "fallback", None) == "defaults":  # FailedConfigRead
+        raise config.read_error  # it does not raise by itself: defaults would read as "nothing is set"
+    return config
+
+
 def _section(config: Optional[dict] = None) -> Any:
     """The ``outbound_policy`` section, None when unset. Raises when the profile's config can't be read."""
     if config is None:
-        from hermes_cli.config import load_config_readonly
-        config = load_config_readonly()
-        if getattr(config, "fallback", None) == "defaults":  # FailedConfigRead: nothing of the file survived
-            raise config.read_error  # it does not raise by itself: defaults would read as "no policy"
+        config = profile_config()
     return config.get("outbound_policy") if isinstance(config, dict) else None
 
 

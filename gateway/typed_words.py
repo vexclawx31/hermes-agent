@@ -71,8 +71,9 @@ def answered(session_key: str, person: str, about: str) -> bool:
     """Whether *person* has written since the last ``told`` that nothing has used up. What they meant is not judged."""
     with _lock:
         chat = _chats.get(session_key)
-        since = chat.told.get(about) if chat else None
-        return since is not None and any(when > since and who == person for when, who, _text in chat.messages)
+        if chat is None or (since := chat.told.get(about)) is None:
+            return False
+        return any(when > since and who == person for when, who, _text in chat.messages)
 
 
 def use_up(session_key: str, about: str) -> None:

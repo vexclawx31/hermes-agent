@@ -29,7 +29,7 @@ from cron.job_args import _changer_from_context
 from cron.jobs import compute_next_run, parse_schedule
 from gateway import typed_words
 from gateway.channel_directory import load_directory
-from gateway.outbound_policy import authorize_outbound, policy_mode
+from gateway.outbound_policy import authorize_outbound, policy_mode, profile_config
 from gateway.session_context import bound_session_env
 from tools.registry import tool_error
 
@@ -59,11 +59,7 @@ def applies() -> bool:
 def listed(platform: str) -> bool:
     """Whether *platform* is on the list. A malformed list, or a config without a readable copy, counts for every chat."""
     try:
-        from hermes_cli.config import load_config_readonly
-        config = load_config_readonly()
-        if getattr(config, "fallback", None) == "defaults":
-            raise config.read_error
-        section = config.get("cron")
+        section = profile_config().get("cron")
         names = section.get("reports_only_from") if isinstance(section, dict) else section
         if names is None:
             return False
