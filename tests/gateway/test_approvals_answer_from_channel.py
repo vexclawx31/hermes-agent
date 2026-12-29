@@ -172,8 +172,8 @@ async def test_the_approvals_command_loosens_only_from_the_channel(tmp_path, mon
         await chat.person("/status")
         await chat.other("/approvals off")
         assert _get_approval_mode() == "manual"
-        await chat.person("/approvals off")
-        assert _get_approval_mode() == "off"
+        await chat.person("/approvals off")  # The other client's refusal may arrive only now, so an answer in the chat proves nothing.
+        await async_wait_until(lambda: _get_approval_mode() == "off", what="the person's command to be handled")
         await chat.other("/approvals manual")
         assert _get_approval_mode() == "manual"
 
