@@ -832,13 +832,12 @@ class SessionAuthority:
 
     async def _admit_native(self, event, fence=None, after_prepare=None):
         import json
-        from gateway.session_envelope import prepare_native, restore_native_source
+        from gateway.session_envelope import note_ingress, prepare_native, restore_native_source
         self._require_admission_open()
         payload = await prepare_native(self.runner, event)
         if after_prepare is not None:
             after_prepare(self.runner, event)
-        if fingerprint := getattr(event, '_ingress_sha256', None):
-            payload['native_text_v1']['ingress_sha256'] = fingerprint  # the delivery before a rewrite
+        note_ingress(event, payload['native_text_v1'])
         from gateway.session_moa_turn import stamp_moa_turn
         stamp_moa_turn(event, payload['native_text_v1'])
         self._require_admission_open()

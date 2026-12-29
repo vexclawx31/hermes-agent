@@ -364,8 +364,12 @@ def _publish_approval_mode(connection, mode):
 def _set_approval_mode(connection, value):
     """``/approvals <mode>``'s own write (``hermes_cli.approval_mode``) for this profile."""
     from gateway.run import _profile_runtime_scope
+    from approval.answer_from import mode_refusal
+    from approval.context import _get_approval_mode
     from hermes_cli.approval_mode import run_approval_mode_command
     with _profile_runtime_scope(Path(connection.authority.profile_id)), _WRITE_LOCK:
+        if _word(value) in ('smart', 'off') and (refusal := mode_refusal(_get_approval_mode(), _word(value))):
+            raise AuthorityRefusal('permission_denied', field='approvals.mode', detail=refusal)
         result = run_approval_mode_command(_word(value) or None)
     if not result.ok:
         from hermes_cli.managed_scope import is_key_managed

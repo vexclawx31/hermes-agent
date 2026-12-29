@@ -13,6 +13,7 @@ import json
 import logging
 import os
 
+from approval.answer_from import is_from_channel, protected_chat
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.session import SessionSource
 from gateway.session_ingress_media import capture_native_media, restore_native_media
@@ -405,7 +406,17 @@ def restore_native(payload, runner=None):
         restore_origin(event, envelope['automation'])
         restore_producer_descriptor(event, envelope['automation'], runner)
     event._restored_native_input = not event.internal and not event.inherit_channel_pin
+    event._from_channel = envelope.get('from_channel') is True  # ``note_ingress``
     return event
+
+
+def note_ingress(event, envelope) -> None:
+    """What the row keeps about how *event* came in, noted when it is committed."""
+    if fingerprint := getattr(event, '_ingress_sha256', None):
+        envelope['ingress_sha256'] = fingerprint  # the delivery before a rewrite
+    # Only where ``approvals.answer_from: channel`` asks for it: every other row stays as it was.
+    if is_from_channel(event) and protected_chat(envelope['route']):
+        envelope['from_channel'] = True
 
 
 async def check_native_route(runner, payload, session_id, available_source, adapter):

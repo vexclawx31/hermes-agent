@@ -257,6 +257,11 @@ def _committed_arrival_context(payload, retained):
     committed = retained['native_text_v1'].get('event', {})
     event.update({key: committed[key] for key in _ARRIVAL_EVENT_FIELDS if key in committed})
     envelope = {**envelope, 'event': event}
+    # Whether the chat's channel delivered it is noted only under ``approvals.answer_from: channel``, which may
+    # have changed since. The committed verdict stands.
+    envelope.pop('from_channel', None)
+    if 'from_channel' in retained['native_text_v1']:
+        envelope['from_channel'] = retained['native_text_v1']['from_channel']
     source = envelope.get('source', {})
     prior = retained['native_text_v1'].get('source', {})
     # Slack resolves this label from users.info on each fresh process. It is not sender

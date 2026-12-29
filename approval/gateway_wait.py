@@ -18,7 +18,7 @@ import uuid
 from collections.abc import Callable
 
 from tools.context import get_interrupt_reason, is_interrupted
-from approval import context as _ctx
+from approval import answer_from, context as _ctx
 from approval.human_wait import activity_heartbeat, human_wait_window
 
 logger = logging.getLogger("approval.gate")
@@ -66,6 +66,18 @@ class _ApprovalEntry:
         # The prompt timed out unanswered; followers woken by its event adopt that timeout.
         self.expired = False
 
+    def take_origin(self, session_key: str) -> None:
+        """Note, once and before anyone can see the request, whose approval counts (``approvals.answer_from``):
+        ``authority["answer_from"]`` is the platform of a protected chat, "" for a chat without a channel, and
+        absent when any client may answer. ``gate.resolve_gateway_approval`` enforces it."""
+        if not answer_from.channel_only():
+            return
+        self.authority["answer_from"] = platform = answer_from.protected_turn(session_key)
+        if platform:
+            self.data["answer_in"] = platform
+        else:
+            self.data["allow_permanent"] = False
+
     def take_route(self, route) -> None:
         """Bind the entry to its ``approval.shared_chat.Route``, once, before anyone can see it. After a
         ``private`` one ``gate.resolve_gateway_approval`` takes only that person's answer."""
@@ -97,7 +109,7 @@ def _same_answerers(leader: dict, follower: dict) -> bool:
     deny (or grant) would answer this wait without its own requester's say."""
     if leader.get("private") != follower.get("private"):
         return False
-    if leader.get("approvers_only") != follower.get("approvers_only"):
+    if any(leader.get(rule) != follower.get(rule) for rule in ("approvers_only", "answer_from")):
         return False
     if "*" in (follower.get("approvers") or []) and "*" in (leader.get("approvers") or []):
         return True
@@ -235,6 +247,7 @@ def _await_gateway_decision(session_key: str, notify_cb, approval_data: dict, *,
         if route.kind == "block":
             return None
         entry = _ApprovalEntry(approval_data)
+        entry.take_origin(session_key)
         entry.take_route(route)
         if identity is not None:
             # Two commands that render alike after redaction must not share one session/always answer.

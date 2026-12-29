@@ -1208,7 +1208,7 @@ class TestDispatchInteractiveReplyApproval:
         calls = []
         monkeypatch.setattr(
             "approval.gate.resolve_gateway_approval",
-            lambda session_key, choice, request_id=None: calls.append((session_key, choice)) or 1,
+            lambda session_key, choice, request_id=None, from_channel=False: calls.append((session_key, choice)) or 1,
         )
 
         raw = {
@@ -1292,7 +1292,7 @@ class TestDispatchInteractiveReplyAuthorization:
         calls = []
         monkeypatch.setattr(
             "approval.gate.resolve_gateway_approval",
-            lambda session_key, choice, request_id=None: calls.append((session_key, choice)) or 1,
+            lambda session_key, choice, request_id=None, from_channel=False: calls.append((session_key, choice)) or 1,
         )
 
         raw = {

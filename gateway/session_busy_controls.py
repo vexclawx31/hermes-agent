@@ -167,6 +167,7 @@ async def yolo_config(connection, ref, params, write):
         raise AuthorityRefusal('invalid_params')
     authorize(connection, ref, params, 'session:control' if write else 'session:read')
     from gateway.session_policy import policy_for_source
+    from approval.answer_from import yolo_refusal
     from approval.gate import is_session_yolo_enabled
     from approval.yolo import restore_gateway_yolo, toggle_session_yolo
     live = connection.authority.sessions[ref.session_id]
@@ -179,11 +180,17 @@ async def yolo_config(connection, ref, params, write):
     persisted = getattr(entry, 'yolo', False) is True
     enabled = is_session_yolo_enabled(live.route) or persisted
     if write:
+        wanted = not enabled if value is None else _YOLO_WORDS[str(value).strip().lower()]
+        def refused():
+            from gateway.run import _profile_runtime_scope
+            with _profile_runtime_scope(Path(connection.authority.profile_id)):
+                return yolo_refusal(live.route)
+        if wanted and (refusal := await asyncio.to_thread(refused)):
+            raise AuthorityRefusal('permission_denied', field='yolo', detail=refusal)
         persist = (lambda on: store.set_session_yolo(live.route, on)) if store is not None else None
         # Off the loop: the persist is a routing-store write (thread-safe), as in the messaging /yolo.
         enabled = await asyncio.to_thread(
-            toggle_session_yolo, live.route, None if value is None else _YOLO_WORDS[str(value).strip().lower()],
-            persisted=persisted, persist=persist)
+            toggle_session_yolo, live.route, wanted, persisted=persisted, persist=persist)
     return {'key': 'yolo', 'value': '1' if enabled else '0', 'scope': 'session'}
 
 

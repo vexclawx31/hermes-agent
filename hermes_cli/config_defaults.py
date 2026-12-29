@@ -1635,6 +1635,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "shared_chat_redirect": "",
         "shared_chat_private_timeout": 600,
         "shared_chat_trusted": {},
+        # answer_from: any | channel — whose approval counts (approval/answer_from.py). any (default): every client of the
+        # gateway may answer a messaging chat's request. channel: only that chat's own channel may approve it, switch
+        # /yolo on there or loosen /approvals; elsewhere "always" counts as "once". Refusing always works. Any other
+        # value counts as channel.
+        "answer_from": "any",
         # Extra rules for the smart-approval guardian's SYSTEM prompt, e.g. "Always ESCALATE
         # commands touching /etc".
         "smart_policy": "",

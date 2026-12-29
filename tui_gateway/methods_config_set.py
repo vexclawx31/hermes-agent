@@ -323,6 +323,16 @@ def _set_focus(rid, params, key, value, session):
     return _kv(rid, key, "on" if target else "off", tool_progress=effective)
 
 
+def _checked_approval_mode(mode: str) -> str:
+    """*mode*, refused when only the agent's own chats may loosen it (``approvals.answer_from``)."""
+    from approval.answer_from import mode_refusal
+    from approval.context import _get_approval_mode
+    from hermes_cli.config_backend import ConfigWriteError
+    if refusal := mode_refusal(_get_approval_mode(), mode):
+        raise ConfigWriteError(refusal, code="approvals_from_channel_only")
+    return mode
+
+
 def _set_approval_mode(rid, params, key, value, session):
     return _set_word(rid, params, "approvals.mode", value, session)  # legacy alias reports the real key
 
@@ -338,7 +348,7 @@ def _set_yolo(rid, params, key, value, session):
         appr = _load_cfg().get("approvals")
         appr = appr if isinstance(appr, dict) else {}
         enable = _BOOL_WORDS.get(raw, _normalize_approval_mode(appr.get("mode", "manual")) != "off")
-        _write_config_key("approvals.mode", "off" if enable else "manual")  # binary: no "smart" restore
+        _write_config_key("approvals.mode", _checked_approval_mode("off" if enable else "manual"))  # binary: no "smart" restore
         _emit_all_session_info()  # reflect the flip in every live indicator
     elif session:
         from approval.yolo import toggle_session_yolo
@@ -431,7 +441,7 @@ def _word_setters() -> dict:
         "busy": (_word, {"queue", "steer", "interrupt"}, "unknown busy mode: {value}",
                  lambda w: _write_config_key("display.busy_input_mode", w)),
         "approvals.mode": (_word, _APPROVAL_MODES, "unknown approval mode: {value}; pick one of manual|smart|off",
-                           lambda w: (_write_config_key("approvals.mode", w), _emit_all_session_info())),
+                           lambda w: (_write_config_key("approvals.mode", _checked_approval_mode(w)), _emit_all_session_info())),
         "details_mode": (_word, _DETAIL_MODES, "unknown details_mode: {value}", lambda w: _write_display_sections(
             sections={section: w for section in _DETAIL_SECTION_NAMES}, details_mode=w)),
         # thinking_mode also keeps details_mode aligned (compat bridge).

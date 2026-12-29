@@ -10,7 +10,7 @@ import logging
 import os
 import sys
 import threading
-from approval import context as _ctx, gateway_wait as _gw
+from approval import answer_from, context as _ctx, gateway_wait as _gw
 from approval.human_wait import activity_heartbeat, human_wait_window
 from tools.context import is_interrupted
 
@@ -358,6 +358,8 @@ def request_elicitation_consent(message: str, description: str, *,
     if _ctx._no_user_can_answer():
         logger.info("Elicitation consent (%s) declined: no user can answer in this session", surface)
         return "decline"
+    if answer_from.protected_turn(session_key):  # the local panel is not this chat's channel
+        return "decline"
 
     # Same observer payload as the gateway branch (#131876); post fires in a finally so the
     # wait settles for observers on the early fail-closed return too.
@@ -369,7 +371,8 @@ def request_elicitation_consent(message: str, description: str, *,
         from tools.terminal_tool import _get_approval_callback
         # Pass the agent thread's panel callback: without it prompt_toolkit fails the prompt closed unseen.
         choice = prompt_dangerous_approval(message, description, timeout_seconds=timeout_seconds,
-                                           allow_permanent=scoped, allow_session=scoped, title=title,
+                                           allow_permanent=scoped and not answer_from.channel_only(),
+                                           allow_session=scoped, title=title,
                                            approval_callback=_get_approval_callback())
         hook_choice = choice
     except Exception as exc:
@@ -377,4 +380,5 @@ def request_elicitation_consent(message: str, description: str, *,
         return "decline"
     finally:
         _ctx._fire_approval_hook("post_approval_response", **hook_kwargs, choice=hook_choice)
+    choice = answer_from.without_channel(choice)
     return _remembered_consent(session_key, choice, remember_key, "cancel")  # timeout mirrors the gateway

@@ -16,6 +16,7 @@ import unicodedata
 from pathlib import Path
 
 from agent.file_safety import deny_key, get_nt_namespace_error, is_pseudo_filesystem_write_path
+from approval.answer_from import protected_turn
 from hermes_constants import get_hermes_home, named_profile_home
 from tools.builtin.files import state as file_state
 from tools.builtin.files.binary import (
@@ -348,7 +349,7 @@ def _request_protected_instruction_approval(reasons: list[str], task_id: str = "
         # -q (every kanban worker), cron and unattended platforms can have a callback registered that nobody
         # answers: fail closed now, and never auto-approve, whatever approvals.<context>_mode says.
         from approval.context import _no_user_can_answer
-        if _no_user_can_answer():
+        if _no_user_can_answer() or protected_turn(session_key):  # the local panel is not a protected chat's channel
             return blocked.format(why=_NO_HUMAN)
         # Same observer payload as the gateway branch (#131876), fired like the
         # dangerous-command CLI prompt in approval/gate.py.

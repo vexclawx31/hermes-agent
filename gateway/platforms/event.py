@@ -186,6 +186,11 @@ class MessageEvent:
     _restored_native_input: bool = field(default=False, init=False, repr=False, compare=False)
     # Run-owned final presentation snapshot; never deserialized from ingress metadata.
     _notification_reply_muted: Optional[bool] = field(default=None, init=False, repr=False, compare=False)
+    # Whether the platform's own channel delivered this message (``BasePlatformAdapter.handle_message``), which is
+    # what ``approvals.answer_from: channel`` asks for. False: text another client submitted into the chat, for good.
+    # None (every event built elsewhere) is no proof either. An init field, so a plugin rewrite
+    # (``dataclasses.replace``) keeps it; never read from ingress metadata.
+    _from_channel: Optional[bool] = field(default=None, kw_only=True, repr=False, compare=False)
     # Set when another sender's event was merged into this one (see gateway/sender_attribution.py).
     _mixed_senders: bool = field(default=False, init=False, repr=False, compare=False)
     # Set by the gateway on a prompt it made itself and routes like the chat's own (a goal continuation, a heartbeat, a
@@ -355,6 +360,8 @@ class MessageEvent:
         if self.sender_id() != other.sender_id():
             self.user_id = self.user_name = ""
         self._absorb_voice_consult(other)
+        if other._from_channel is False:
+            self._from_channel = False
 
     def _absorb_voice_consult(self, other: "MessageEvent") -> None:
         """A realtime voice consult and a typed message share one turn: it keeps BOTH contracts.

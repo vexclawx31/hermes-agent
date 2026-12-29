@@ -903,6 +903,7 @@ class RelayAdapter(RelayAuthLifecycleMixin, RelayDiscordInteractionMixin, BasePl
             # The connector does not transmit a provider timestamp. Local arrival
             # time must not change the fingerprint of a retried provider identity.
             event.timestamp = datetime.fromtimestamp(0, UTC)
+            self._note_channel(event)  # admission bypasses ``handle_message``
             # Never wait for inference or outbound ACKs (those need this same WS reader).
             return await admit_relay_delivery(self, runner, event)
         await self.handle_message(event)
