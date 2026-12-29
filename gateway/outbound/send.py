@@ -18,6 +18,7 @@ from gateway.outbound.senders import (
     SharedBotTargetRefused, _adapter_media_method, _error, _live_adapter, _media_caption_split,
     _optional_sender_kwargs, _plugin_standalone_sender, _registry_standalone_send, _resolve_slack_user_target,
     _sanitize_error_text, _send_matrix_via_adapter)
+from gateway.outbound_policy import read_only_chat_refusal
 from tools.context import run_async
 from tools.registry import tool_error
 from hermes_cli.profile_env import load_env_file
@@ -43,7 +44,6 @@ def send_message_tool(args, **kw):
     if action != "send":
         return tool_error(f"Unknown action '{action}': send_message only sends. "
                           "List targets with `hermes send --list`.")
-    from gateway.outbound_policy import read_only_chat_refusal
     if refusal := read_only_chat_refusal():
         return tool_error(refusal)
     return _handle_send(args)

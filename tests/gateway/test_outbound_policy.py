@@ -351,7 +351,7 @@ def test_a_script_that_execute_code_starts_knows_its_chat(chat, sends, tmp_path,
         env = _build_child_env(rpc_endpoint="unused", rpc_token="unused", tmpdir=str(tmp_path), child_python=sys.executable)
     finally:
         clear_session_vars(tokens)
-    child = subprocess.run([sys.executable, "-c", _CHILD], env=env, cwd=tmp_path, capture_output=True, text=True, timeout=60)
+    child = subprocess.run([sys.executable, "-c", _CHILD], env=env, cwd=tmp_path, capture_output=True, text=True, timeout=60, check=False)
     assert child.returncode == 0, child.stderr
     assert (child.stdout.strip() == "handled") is sends
     assert ("can't send messages" in child.stdout) is not sends
