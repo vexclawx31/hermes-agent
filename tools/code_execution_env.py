@@ -14,6 +14,7 @@ from typing import Dict
 
 from agent.runtime_cwd import process_cwd, scope_terminal_cwd
 from agent.turn_lineage import mark_turn_child_env
+from gateway.session_context import get_session_env
 from pm.user_facing import git_path_for_children
 from terminal_backends.local_env_policy import (
     _bootstrap_token_env_now, _is_always_strip, _plugin_terminal_env_strip_folded)
@@ -150,6 +151,10 @@ def _build_child_env(*, rpc_endpoint: str, rpc_token: str, tmpdir: str,
         child_env["PATH"] = git_path_for_children(child_env["PATH"])
     # Its subprocesses are this turn's, like a terminal command's (agent.turn_lineage).
     mark_turn_child_env(child_env)
+    # Which chat platform this turn belongs to, as a terminal command knows it: ``outbound_policy.read_only_from``
+    # must hold for a Hermes command that a script starts, too.
+    if chat_platform := get_session_env("HERMES_SESSION_PLATFORM", ""):
+        child_env["HERMES_SESSION_PLATFORM"] = chat_platform
     child_env["HERMES_RPC_SOCKET"] = rpc_endpoint
     child_env["HERMES_RPC_TOKEN"] = rpc_token
     child_env["PYTHONDONTWRITEBYTECODE"] = "1"

@@ -2,6 +2,8 @@
 
 import asyncio
 import json
+import subprocess
+import sys
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -10,6 +12,9 @@ import pytest
 from gateway.config import Platform
 from gateway import outbound_policy as op
 from gateway.outbound.send import send_message_tool
+from gateway.session_context import clear_session_vars, set_session_vars
+from hermes_cli.cron import cron_command
+from tools.code_execution_env import _build_child_env
 
 SLACK_CHANNEL = "C0123456789"
 SLACK_USER = "U0123456789"
@@ -228,7 +233,6 @@ def test_enforce_without_plugin_refuses():
 
 def _sent_from(chat, config, targets=("slack:" + SLACK_CHANNEL,)):
     """The answers to a send that a command of *chat* makes, and whether it got as far as handling the send."""
-    from gateway.session_context import clear_session_vars, set_session_vars
     handled = []
     tokens = set_session_vars(platform=chat, chat_id="home", chat_type="dm", user_id="jo") if chat else []
     try:
@@ -244,7 +248,7 @@ def test_a_read_only_chat_sends_nowhere():
     targets = ("slack:" + SLACK_CHANNEL, "whatsapp:123@g.us", "telegram:1001", "telegram")
     answers, handled = _sent_from("canvas", {"outbound_policy": {"read_only_from": ["Canvas"]}}, targets)
     assert handled == []
-    assert all("can't be sent from canvas" in answer["error"] for answer in answers)
+    assert all("run from canvas can't send messages" in answer["error"] for answer in answers)
 
 
 @pytest.mark.parametrize("chat, config", [
@@ -260,8 +264,12 @@ def test_a_malformed_list_refuses_in_every_chat(value):
     assert _sent_from("slack", {"outbound_policy": {"read_only_from": value}})[1] == []
 
 
+@pytest.mark.parametrize("section", [["canvas"], "canvas", True, 0, []])
+def test_a_section_that_is_no_mapping_refuses_in_every_chat(section):
+    assert _sent_from("slack", {"outbound_policy": section})[1] == []
+
+
 def test_an_unreadable_config_refuses_in_every_chat():
-    from gateway.session_context import clear_session_vars, set_session_vars
     tokens = set_session_vars(platform="slack", chat_id="home")
     try:
         with patch("hermes_cli.config.load_config_readonly", side_effect=OSError("unreadable")):
@@ -273,3 +281,58 @@ def test_an_unreadable_config_refuses_in_every_chat():
 def test_read_only_from_is_no_platform_mode():
     config = {"outbound_policy": {"read_only_from": ["canvas"]}}
     assert op.policy_mode("slack", config) is None and op.policy_mode("canvas", config) is None
+
+
+def _cron_from(chat, **args):
+    """The exit code of a `hermes cron` command that *chat* runs, and whether the subcommand itself was reached."""
+    reached = []
+    subcommand = args["cron_command"] or "list"
+    tokens = set_session_vars(platform=chat, chat_id="home")
+    try:
+        with patch("hermes_cli.config.load_config_readonly", return_value={"outbound_policy": {"read_only_from": ["canvas"]}}), \
+                patch.dict("hermes_cli.cron._CRON_SUBCOMMANDS", {subcommand: lambda _args: reached.append(subcommand) or 0}):
+            code = cron_command(SimpleNamespace(**args))
+    finally:
+        clear_session_vars(tokens)
+    return code, reached
+
+
+@pytest.mark.parametrize("args", [
+    *({"cron_command": name} for name in ("create", "add", "edit", "pause", "resume", "run", "cancel", "remove", "tick")),
+    {"cron_command": "incidents", "incident_action": "ack"}, {"cron_command": "notepad", "notepad_action": "set"}])
+def test_a_read_only_chat_changes_no_cron_job(args, capsys):
+    assert _cron_from("canvas", **args) == (1, [])
+    assert "can't change cron jobs" in capsys.readouterr().out
+    assert _cron_from("slack", **args) == (0, [args["cron_command"]])
+
+
+@pytest.mark.parametrize("args", [
+    *({"cron_command": name} for name in (None, "list", "status", "doctor", "runs")),
+    {"cron_command": "incidents", "incident_action": "list"}, {"cron_command": "notepad", "notepad_action": None}])
+def test_a_read_only_chat_still_looks_at_cron_jobs(args):
+    assert _cron_from("canvas", **args)[0] == 0
+
+
+_CHILD = """
+from unittest.mock import patch
+from gateway.outbound.send import send_message_tool
+with patch("gateway.outbound.send._handle_send", return_value="handled"):
+    print(send_message_tool({"target": "slack:C1", "message": "t"}))
+"""
+
+
+@pytest.mark.parametrize("chat, sends", [("canvas", False), ("slack", True)])
+def test_a_script_that_execute_code_starts_knows_its_chat(chat, sends, tmp_path, monkeypatch):
+    home = tmp_path / "hermes"
+    home.mkdir()
+    (home / "config.yaml").write_text("outbound_policy:\n  read_only_from: [canvas]\n", encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    tokens = set_session_vars(platform=chat, chat_id="home")
+    try:
+        env = _build_child_env(rpc_endpoint="unused", rpc_token="unused", tmpdir=str(tmp_path), child_python=sys.executable)
+    finally:
+        clear_session_vars(tokens)
+    child = subprocess.run([sys.executable, "-c", _CHILD], env=env, cwd=tmp_path, capture_output=True, text=True, timeout=60)
+    assert child.returncode == 0, child.stderr
+    assert (child.stdout.strip() == "handled") is sends
+    assert ("can't send messages" in child.stdout) is not sends
