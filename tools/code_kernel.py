@@ -39,7 +39,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple, TypedDict
 
 from agent import deadline as agent_deadline
 from agent.delegation_context import current_delegation_id, is_delegated_child_context
-from gateway.session_context import COMMAND_CHAT, get_session_env
+from gateway.session_context import bound_session_env, get_session_env
 from tools.code_execution_rpc import dispatch_sandbox_call
 from tools.context import prompt_callback_accessors
 from tools.terminal_tool_result import _cwd_fallback_note
@@ -617,11 +617,10 @@ def _resolve_owner(task_id: str) -> str:
         session_key = get_current_session_key(default="")
     except Exception:
         session_key = ""
-    owner = session_key or (task_id or "")
     # A job started by hand runs under the starting chat's key, but with the limits of the chat it was made in. A kernel's
-    # environment is fixed when it starts, so the two never share one.
-    if made_in := get_session_env(COMMAND_CHAT.name, ""):
-        owner = f"{owner}::job::{made_in}"
+    # environment is fixed when it starts, so a job's kernel belongs to its run, as when the scheduler starts it.
+    in_a_job = bound_session_env("HERMES_CRON_SESSION") == "1"
+    owner = ("" if in_a_job else session_key) or (task_id or "")
     from terminal_backends.hosted_scope import current_sandbox_key
     if sandbox := current_sandbox_key():
         # Session keys are not unique across hosted agents; a kernel belongs to one agent's sandbox.

@@ -513,11 +513,12 @@ def test_a_job_changed_elsewhere_keeps_the_chat_it_was_made_in():
 
 @pytest.mark.platforms("posix")
 @pytest.mark.parametrize("job_first", [True, False])
-def test_a_job_and_the_chat_that_starts_it_never_share_a_python_process(job_first):
+@pytest.mark.parametrize("made_in, started_in", [("canvas", "slack"), ("slack", "canvas"), (None, "canvas")])
+def test_a_job_and_the_chat_that_starts_it_never_share_a_python_process(made_in, started_in, job_first):
     """Its environment is fixed when it starts: the job would get the chat's freedom, or the chat the job's limits."""
     (get_hermes_home() / "config.yaml").write_text(json.dumps({"outbound_policy": {"read_only_from": ["canvas"]}, "terminal": {"backend": "local"},
                                                                     "approvals": {"mode": "off", "cron_mode": "approve"}}))
-    job = _job_made_in("canvas", prompt="report")
+    job = _job_made_in(made_in, prompt="report")
     cell = f"import sys; sys.path.insert(0, {str(Path(op.__file__).parents[1])!r})\n{_ONE_COMMAND}"
 
     @keeps_chat_limits
@@ -530,13 +531,13 @@ def test_a_job_and_the_chat_that_starts_it_never_share_a_python_process(job_firs
             scope.exit()
 
     def in_the_chat():
-        tokens = set_session_vars(platform="slack", chat_id="home")
+        tokens = set_session_vars(platform=started_in, chat_id="home")
         try:
             return execute_code(cell, task_id="turn")
         finally:
             clear_session_vars(tokens)
 
-    token = set_current_session_key("agent:main:slack:dm:home")
+    token = set_current_session_key("agent:main:chat:dm:home")
     try:
         if job_first:
             run, chat = in_the_run(job), in_the_chat()
@@ -545,7 +546,8 @@ def test_a_job_and_the_chat_that_starts_it_never_share_a_python_process(job_firs
     finally:
         reset_current_session_key(token)
         shutdown_all_kernels()
-    assert "may send" in chat and "Refused" in run, (chat, run)
+    assert ("Refused" in chat, "Refused" in run) == (started_in == "canvas", made_in == "canvas"), (chat, run)
+    assert ("may send" in chat, "may send" in run) == (started_in != "canvas", made_in != "canvas"), (chat, run)
 
 
 def test_where_a_job_was_made_without_a_bound_turn():

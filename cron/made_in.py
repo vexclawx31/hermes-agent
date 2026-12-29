@@ -1,8 +1,8 @@
 """The chat platform a scheduled job was made in (``made_in`` in its record).
 
-``create_job`` stores it itself, from the session or the slash command that creates the job: it is no argument, and ``update_job`` refuses to change
-it. ``origin`` can't serve here, because a chat that can't receive a later report leaves none. A job without the field (made in
-no chat, or before the field existed) has no limits of its own.
+``create_job`` stores it itself, from the session or the slash command that creates the job: it is no argument, and
+``update_job`` refuses to change it. ``origin`` can't serve here, because a chat that can't receive a later report leaves none.
+A job without the field (made in no chat, or before the field existed) has no limits of its own.
 """
 
 from __future__ import annotations
