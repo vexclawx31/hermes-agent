@@ -504,7 +504,7 @@ In these chats `hermes send` is refused for every destination, and so is every `
 
 Platform names in `outbound_policy` may be written in any case and with or without the plugin suffix (`slack`, `Slack`, `slack-platform`). If a platform appears twice, `enforce` wins. While any platform is set to `enforce`, a send to a platform Hermes doesn't know is refused.
 
-This is a safeguard, not a wall. The policy is read live from `config.yaml`, so an agent that can write files can switch it off. A command can still send if it drops the session variables, uses another profile (`hermes -p`), calls the platform with its own token, or goes through `hermes webhook subscribe`, Kanban notifications or a nested `hermes chat`. A plugin's own tools aren't covered; the plugin has to refuse them.
+This is a safeguard, not a wall. The policy is read live from `config.yaml`, so an agent that can write files can switch it off. A command can still send if it drops the session variables, uses another profile (`hermes -p`), calls the platform with its own token, or goes through `hermes webhook subscribe`, `hermes peer`, Kanban notifications or a nested `hermes chat`. `execute_code` on a remote backend isn't covered either. The rule holds for commands, not for the agent's tools: leave the `cronjob` tool out of such a chat's tool list or limit it with [`cron.reports_only_from`](./features/cron.md#reports-only-chats), and let a plugin refuse its own tools.
 
 ## File Write Safety [#file-write-safety]
 

@@ -12,6 +12,7 @@ import pytest
 from gateway.config import Platform
 from gateway import outbound_policy as op
 from gateway.outbound.send import send_message_tool
+from gateway.platform_registry import PlatformEntry, platform_registry
 from gateway.session_context import clear_session_vars, set_session_vars
 from hermes_cli.console_engine import ConsoleCommandError, _cron_pause, _cron_resume, _cron_run
 from hermes_cli.cron import cron_command
@@ -263,9 +264,30 @@ def test_a_known_platform_without_a_policy_is_still_not_asked():
     assert calls == []
 
 
-def test_another_spelling_in_the_send_command_is_checked_too():
-    result, sent, resolved, _calls = _send(f"slack-platform:{SLACK_CHANNEL}", "enforce", lambda _k: [{"allow": False, "reason": "no"}])
-    assert "error" in result and sent == [] and resolved == []
+def test_a_plugin_platform_whose_own_name_ends_in_platform_keeps_it():
+    names = ("duo", "duo-platform")
+    for name in names:
+        platform_registry.register(PlatformEntry(name=name, label=name, adapter_factory=lambda _c: None, check_fn=lambda: True, source="plugin"))
+    try:
+        for mode, reached in (("audit", ["duo-platform"]), ("enforce", ["duo-platform"])):
+            calls, config = [], {"outbound_policy": {"duo-platform": mode}}
+            with patch("hermes_cli.plugins.invoke_hook", side_effect=_hook([{"allow": True}], calls)):
+                for name in names:
+                    assert op.authorize_outbound(name, action="send", chat_id="1", path="cron", config=config) is None
+            assert [call["platform"] for call in calls] == reached
+    finally:
+        for name in names:
+            platform_registry.unregister(name)
+
+
+def test_audit_never_blocks_an_unknown_platform():
+    with patch("hermes_cli.plugins.invoke_hook", side_effect=_hook([{"allow": False, "reason": "no"}])):
+        assert op.authorize_outbound("nonsense", action="send", chat_id="1", path="cron", config={"outbound_policy": {"nonsense": "audit"}}) is None
+
+
+@pytest.mark.parametrize("name", ["telegram", "Telegram-Platform", "telegram -platform-platform", "canvas-platform", "duo-platform"])
+def test_the_one_form_stays_the_same(name):
+    assert op.canonical_platform(op.canonical_platform(name)) == op.canonical_platform(name)
 
 
 # ---- read_only_from: chats whose commands may not send

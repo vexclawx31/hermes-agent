@@ -494,7 +494,7 @@ cadence, or run a "cron librarian" job that reconciles the whole table
 Prefer prompts that update existing jobs (list first, then update by ID)
 over ones that create new jobs each run.
 
-## Chats that may only schedule reports (`cron.reports_only_from`)
+## Chats that may only schedule reports (`cron.reports_only_from`) [#reports-only-chats]
 
 A list of chat platforms from which the agent may only create jobs that report to one channel:
 
