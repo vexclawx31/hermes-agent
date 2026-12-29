@@ -11,7 +11,8 @@ from unittest.mock import patch
 
 import pytest
 
-from cron.jobs import get_job, update_job
+from approval.context import reset_current_session_key, set_current_session_key
+from cron.jobs import create_job, get_job, update_job
 from cron.made_in import keeps_chat_limits
 from cron.scheduler import run_job
 from cron.scheduler_run_scope import _CronRunScope
@@ -24,6 +25,8 @@ from hermes_cli.console_engine import ConsoleCommandError, _cron_pause, _cron_re
 from hermes_cli.cron import cron_command
 from hermes_constants import get_hermes_home
 from tools.code_execution_env import _build_child_env
+from tools.code_execution_tool import execute_code
+from tools.code_kernel import shutdown_all_kernels
 from tools.cronjob_tools import cronjob
 
 SLACK_CHANNEL = "C0123456789"
@@ -506,6 +509,52 @@ def test_a_job_changed_elsewhere_keeps_the_chat_it_was_made_in():
             clear_session_vars(tokens)
             assert ok, error
             assert ("may send" in output) is sends, output
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("job_first", [True, False])
+def test_a_job_and_the_chat_that_starts_it_never_share_a_python_process(job_first):
+    """Its environment is fixed when it starts: the job would get the chat's freedom, or the chat the job's limits."""
+    (get_hermes_home() / "config.yaml").write_text(json.dumps({"outbound_policy": {"read_only_from": ["canvas"]}, "terminal": {"backend": "local"},
+                                                                    "approvals": {"mode": "off", "cron_mode": "approve"}}))
+    job = _job_made_in("canvas", prompt="report")
+    cell = f"import sys; sys.path.insert(0, {str(Path(op.__file__).parents[1])!r})\n{_ONE_COMMAND}"
+
+    @keeps_chat_limits
+    def in_the_run(job):
+        scope = _CronRunScope(job, job["id"], "run")
+        scope.enter()
+        try:
+            return execute_code(cell, task_id=scope.task_id)
+        finally:
+            scope.exit()
+
+    def in_the_chat():
+        tokens = set_session_vars(platform="slack", chat_id="home")
+        try:
+            return execute_code(cell, task_id="turn")
+        finally:
+            clear_session_vars(tokens)
+
+    token = set_current_session_key("agent:main:slack:dm:home")
+    try:
+        if job_first:
+            run, chat = in_the_run(job), in_the_chat()
+        else:
+            chat, run = in_the_chat(), in_the_run(job)
+    finally:
+        reset_current_session_key(token)
+        shutdown_all_kernels()
+    assert "may send" in chat and "Refused" in run, (chat, run)
+
+
+def test_where_a_job_was_made_without_a_bound_turn():
+    """A slash command such as ``/suggestions accept`` names the chat only in ``origin``; a running job passes its own chat on."""
+    where = {"platform": "canvas", "chat_id": "home"}
+    assert create_job(prompt="x", schedule="every 2h", origin=where)["made_in"] == "canvas"
+    made = keeps_chat_limits(lambda job: create_job(prompt="x", schedule="every 2h"))({"made_in": "canvas"})
+    assert made["made_in"] == "canvas"
+    assert "made_in" not in create_job(prompt="x", schedule="every 2h")
 
 
 def test_a_job_from_before_the_field_existed_is_not_limited():
