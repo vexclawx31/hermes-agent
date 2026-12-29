@@ -1636,9 +1636,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "shared_chat_private_timeout": 600,
         "shared_chat_trusted": {},
         # answer_from: any | channel — whose approval counts (approval/answer_from.py). any (default): every client of the
-        # gateway may answer a messaging chat's request. channel: only that chat's own channel may approve it, switch
-        # /yolo on there or loosen /approvals; elsewhere "always" counts as "once". Refusing always works. Any other
-        # value counts as channel.
+        # gateway may answer a messaging chat's request. channel (and any other value): only that chat's own channel may
+        # approve it, switch /yolo on there or loosen /approvals; elsewhere "always" counts as "once". Refusing always works.
         "answer_from": "any",
         # Extra rules for the smart-approval guardian's SYSTEM prompt, e.g. "Always ESCALATE
         # commands touching /etc".
@@ -1768,6 +1767,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # created this way are user-owned in the same flat jobs table. Interactive toolsets
         # (messaging/clarify) stay denied in cron regardless.
         "allow_agent_scheduling": False,
+        "reports_only_from": [],  # chats that may only schedule reports, e.g. ["canvas"] (cron/report_only.py)
         # Pre-dispatch validation: before building any agent machinery, verify the provider API key
         # resolves (unless a fallback chain exists), attached skills are ready, and delivery
         # platforms are configured. Failure -> last_status=blocked_config, ONE alert, no LLM call.

@@ -47,13 +47,19 @@ MODES = ("audit", "enforce")
 COMMAND_CHAT_ENV = "HERMES_COMMAND_CHAT"  # the chat platform an ``execute_code`` script was started from
 
 
+def profile_config() -> Any:
+    """The profile's config; raises when nothing of the file could be read, neither now nor from its last readable copy."""
+    from hermes_cli.config import load_config_readonly
+    config: Any = load_config_readonly()
+    if getattr(config, "fallback", None) == "defaults":  # FailedConfigRead
+        raise config.read_error  # it does not raise by itself: defaults would read as "nothing is set"
+    return config
+
+
 def _section(config: Optional[dict] = None) -> Any:
     """The ``outbound_policy`` section, None when unset. Raises when the profile's config can't be read."""
     if config is None:
-        from hermes_cli.config import load_config_readonly
-        config = load_config_readonly()
-        if getattr(config, "fallback", None) == "defaults":  # FailedConfigRead: nothing of the file survived
-            raise config.read_error  # it does not raise by itself: defaults would read as "no policy"
+        config = profile_config()
     return config.get("outbound_policy") if isinstance(config, dict) else None
 
 
@@ -139,11 +145,13 @@ def authorize_outbound(
     cron_job_id: Optional[str] = None,
     cron_target: Optional[str] = None,
     config: Optional[dict] = None,
+    facts: Optional[dict] = None,
 ) -> Optional[str]:
     """None when the send may proceed, else the refusal text to return to the caller.
 
     ``stage`` is ``"target"`` for a raw target before any resolution (a Slack user target must be refused before
-    user->DM resolution opens a conversation) and ``"resolved"`` for the final destination.
+    user->DM resolution opens a conversation) and ``"resolved"`` for the final destination. *facts* receives what an
+    allowing policy says about the channel (``channel: {"name", "shared_outside"}``, optional); no fact means unknown.
     """
     asked, platform_name = platform_name, canonical_platform(platform_name)  # cron keeps what the user typed
     mode = policy_mode(platform_name, config)
@@ -172,6 +180,9 @@ def authorize_outbound(
         elif refusal is not None:
             problem = str(refusal.get("reason") or "refused by the outbound policy")[:300]
     if problem is None:
+        if facts is not None:
+            for answer in answers:
+                facts.update(answer["channel"] if isinstance(answer.get("channel"), dict) else {})
         return None
     logger.warning(
         "outbound policy %s: %s to %s:%s%s (path=%s stage=%s job=%s text_sha=%s): %s",

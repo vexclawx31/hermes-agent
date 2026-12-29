@@ -494,6 +494,29 @@ cadence, or run a "cron librarian" job that reconciles the whole table
 Prefer prompts that update existing jobs (list first, then update by ID)
 over ones that create new jobs each run.
 
+## Chats that may only schedule reports (`cron.reports_only_from`) [#reports-only-chats]
+
+A list of chat platforms from which the agent may only create jobs that report to one channel:
+
+```yaml
+cron:
+  reports_only_from: [canvas]   # default: [], every chat has the whole job tool
+```
+
+From such a chat:
+
+- Jobs can be created, nothing else. Listing, changing, running and removing them works from another chat.
+- It must be a private chat, and one known person must have sent the message. That person is stored as the job's creator.
+- The report goes to exactly one channel, given by its exact name or ID. The person must have named it in this conversation, as `#name`, by its ID or link, or by a bare name that contains a hyphen, underscore or digit. Only messages the chat's own channel delivered count, without attachments and quotes. They are kept in memory, so after a gateway restart the person has to name the channel again. The job stores the ID; direct messages and threads are refused.
+- `outbound_policy` must be on `enforce` for the channel's platform. The policy is asked before the job is stored, and again at each delivery.
+- If the channel is shared outside the organization, or the policy plugin doesn't say, the agent has to tell the person first. The job can be created only after the person has written again. One answer is for one attempt; if storing the job fails, the agent has to ask again.
+- The first run is at least one hour away, and any two runs are at least one hour apart, except when a missed run is caught up after downtime. One-off jobs are allowed.
+- No scripts, monitors, links to other jobs, own tool list, separate failure channel or manual run.
+
+A malformed list applies this to every chat, and so does a broken `config.yaml` without a readable last copy.
+
+What this can't do: a job told to "say exactly this" posts that sentence, an hour later at the earliest. The code sees that the person wrote again, not that they said yes; in a chat that accepts messages while the agent is still working, a message sent before they saw the question counts too. If a channel becomes shared after the job was created, nobody is asked again. If the platform is unreachable at delivery, the report goes out on reconnection without a second check. After downtime, a missed run may be caught up shortly before the next one. The job runs with the agent's normal cron tools, so what its prompt can read there is decided by those. The rule covers the job tool; set `outbound_policy.read_only_from` for the same chat to close `hermes cron` in its terminal. An agent that can write files or change its settings there can still go around both.
+
 ## How it works
 
 **Cron execution is handled by the gateway daemon.** The gateway ticks the scheduler every 60 seconds, running any due jobs in isolated agent sessions.
