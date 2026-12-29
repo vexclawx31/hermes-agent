@@ -43,6 +43,9 @@ def send_message_tool(args, **kw):
     if action != "send":
         return tool_error(f"Unknown action '{action}': send_message only sends. "
                           "List targets with `hermes send --list`.")
+    from gateway.outbound_policy import read_only_chat_refusal
+    if refusal := read_only_chat_refusal():
+        return tool_error(refusal)
     return _handle_send(args)
 
 

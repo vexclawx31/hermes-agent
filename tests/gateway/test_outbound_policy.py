@@ -222,3 +222,54 @@ def test_enforce_without_plugin_refuses():
     result, sent, _resolved, _calls = _send(f"slack:{SLACK_CHANNEL}", "enforce", lambda _k: [])
     assert "no outbound policy answered" in result["error"]
     assert sent == []
+
+
+# ---- read_only_from: chats whose commands may not send
+
+def _sent_from(chat, config, targets=("slack:" + SLACK_CHANNEL,)):
+    """The answers to a send that a command of *chat* makes, and whether it got as far as handling the send."""
+    from gateway.session_context import clear_session_vars, set_session_vars
+    handled = []
+    tokens = set_session_vars(platform=chat, chat_id="home", chat_type="dm", user_id="jo") if chat else []
+    try:
+        with patch("hermes_cli.config.load_config_readonly", return_value=config), \
+                patch("gateway.outbound.send._handle_send", side_effect=lambda args: handled.append(args["target"]) or "{}"):
+            answers = [json.loads(send_message_tool({"target": target, "message": "t"})) for target in targets]
+    finally:
+        clear_session_vars(tokens)
+    return answers, handled
+
+
+def test_a_read_only_chat_sends_nowhere():
+    targets = ("slack:" + SLACK_CHANNEL, "whatsapp:123@g.us", "telegram:1001", "telegram")
+    answers, handled = _sent_from("canvas", {"outbound_policy": {"read_only_from": ["Canvas"]}}, targets)
+    assert handled == []
+    assert all("can't be sent from canvas" in answer["error"] for answer in answers)
+
+
+@pytest.mark.parametrize("chat, config", [
+    ("canvas", {}), ("canvas", {"outbound_policy": None}), ("canvas", {"outbound_policy": {"slack": "enforce"}}),
+    ("canvas", {"outbound_policy": {"read_only_from": []}}), ("slack", {"outbound_policy": {"read_only_from": ["canvas"]}}),
+    ("", {"outbound_policy": {"read_only_from": ["canvas"]}}), ("", {"outbound_policy": {"read_only_from": "broken"}})])
+def test_every_other_chat_and_a_plain_shell_still_send(chat, config):
+    assert _sent_from(chat, config)[1] == ["slack:" + SLACK_CHANNEL]
+
+
+@pytest.mark.parametrize("value", ["canvas", ["canvas", 7], [""], {"canvas": True}, True])
+def test_a_malformed_list_refuses_in_every_chat(value):
+    assert _sent_from("slack", {"outbound_policy": {"read_only_from": value}})[1] == []
+
+
+def test_an_unreadable_config_refuses_in_every_chat():
+    from gateway.session_context import clear_session_vars, set_session_vars
+    tokens = set_session_vars(platform="slack", chat_id="home")
+    try:
+        with patch("hermes_cli.config.load_config_readonly", side_effect=OSError("unreadable")):
+            assert "Nothing was sent" in op.read_only_chat_refusal()
+    finally:
+        clear_session_vars(tokens)
+
+
+def test_read_only_from_is_no_platform_mode():
+    config = {"outbound_policy": {"read_only_from": ["canvas"]}}
+    assert op.policy_mode("slack", config) is None and op.policy_mode("canvas", config) is None
