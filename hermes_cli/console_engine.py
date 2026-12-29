@@ -764,10 +764,18 @@ def _cron_list(_engine: HermesConsoleEngine, args: list[str]) -> str:
     return _capture_output(lambda: cron_list(show_all=ns.all))
 
 
+def _refuse_from_read_only_chat() -> None:
+    """These handlers change jobs without ``cron_command``, which asks the same."""
+    from gateway.outbound_policy import read_only_chat_refusal
+    if refusal := read_only_chat_refusal(action="change cron jobs"):
+        raise ConsoleCommandError(refusal)
+
+
 def _cron_job_action(args: list[str], usage: str, action: str, run) -> str:
     """Shared body for single-job cron commands: ``run(job_ref) -> job | None``."""
     if len(args) != 1:
         raise ConsoleCommandError(f"Usage: {usage}")
+    _refuse_from_read_only_chat()
     from cron.jobs import AmbiguousJobReference
     try:
         job = run(args[0])
@@ -789,6 +797,7 @@ def _cron_resume(_engine: HermesConsoleEngine, args: list[str]) -> str:
     ns = _parse("cron resume", args, "job", "--at", (("--run-now",), dict(action="store_true")))
     if ns.at and ns.run_now:
         raise ConsoleCommandError("Use exactly one of --at or --run-now.")
+    _refuse_from_read_only_chat()
     from cron.jobs import AmbiguousJobReference, _hermes_now, rearm_oneshot, resume_job
     try:
         job = (

@@ -20,7 +20,7 @@ Config (profile ``config.yaml``)::
 
 ``read_only_from`` is separate from the modes and covers every destination platform. It refuses ``hermes send`` and every
 ``hermes cron`` subcommand that isn't only looking (a new or changed job could post), from the terminal and from
-``execute_code``; the command knows its chat from the session platform it inherits. A safeguard, not a wall: a command can
+``execute_code``, ``hermes console`` included; the command knows its chat from a variable it inherits. A safeguard, not a wall: a command can
 drop that variable, name another profile (``hermes -p``, whose own policy then counts), use the platform's token itself, or
 send in other ways (``hermes webhook subscribe``, kanban notifications, a nested ``hermes chat``). The scheduler's own
 deliveries aren't affected.
@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import uuid
 from typing import Any, Optional
 
@@ -40,6 +41,7 @@ logger = logging.getLogger(__name__)
 
 HOOK = "authorize_outbound_send"
 MODES = ("audit", "enforce")
+COMMAND_CHAT_ENV = "HERMES_COMMAND_CHAT"  # the chat platform an ``execute_code`` script was started from
 
 
 def _section(config: Optional[dict] = None) -> Any:
@@ -54,10 +56,10 @@ def _section(config: Optional[dict] = None) -> Any:
 
 def read_only_chat_refusal(config: Optional[dict] = None, action: str = "send messages") -> Optional[str]:
     """Why the chat this command runs in may not do *action* (``read_only_from``), None when it may. A process outside any
-    chat may. An unreadable config, a section that isn't a mapping or a value that isn't a list of names refuses in every
+    chat may. A config without a readable copy, a section that isn't a mapping or a value that isn't a list of names refuses in every
     chat."""
     from gateway.session_context import get_session_env
-    chat = get_session_env("HERMES_SESSION_PLATFORM", "").strip().lower()
+    chat = (get_session_env("HERMES_SESSION_PLATFORM", "") or os.getenv(COMMAND_CHAT_ENV, "")).strip().lower()
     if not chat:
         return None
     try:

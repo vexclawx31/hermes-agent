@@ -13,6 +13,7 @@ from gateway.config import Platform
 from gateway import outbound_policy as op
 from gateway.outbound.send import send_message_tool
 from gateway.session_context import clear_session_vars, set_session_vars
+from hermes_cli.console_engine import ConsoleCommandError, _cron_pause, _cron_resume, _cron_run
 from hermes_cli.cron import cron_command
 from tools.code_execution_env import _build_child_env
 
@@ -283,6 +284,24 @@ def test_read_only_from_is_no_platform_mode():
     assert op.policy_mode("slack", config) is None and op.policy_mode("canvas", config) is None
 
 
+@pytest.mark.parametrize("verdict, sends", [({"allow": True}, True), ({"allow": False, "reason": "not on the list"}, False), (None, False)])
+def test_where_from_leaves_where_to_alone(verdict, sends):
+    """``read_only_from`` beside ``telegram: enforce``: an allowlist plugin gets the same question and decides the same."""
+    seen = []
+    for extra in ({}, {"read_only_from": ["canvas"]}):
+        calls, config = [], {"outbound_policy": {"telegram": "enforce", **extra}}
+        tokens = set_session_vars(platform="telegram", chat_id="1001", chat_type="dm", user_id="jo")
+        try:
+            with patch("hermes_cli.plugins.invoke_hook", side_effect=_hook([verdict], calls)):
+                assert op.read_only_chat_refusal(config) is None
+                answer = op.authorize_outbound("telegram", action="send", chat_id="1001", text="t", path="core", config=config)
+        finally:
+            clear_session_vars(tokens)
+        assert (answer is None) is sends
+        seen.append((answer, [{name: value for name, value in call.items() if name != "call_id"} for call in calls]))
+    assert seen[0] == seen[1] and len(seen[0][1]) == 1
+
+
 def _cron_from(chat, **args):
     """The exit code of a `hermes cron` command that *chat* runs, and whether the subcommand itself was reached."""
     reached = []
@@ -336,3 +355,24 @@ def test_a_script_that_execute_code_starts_knows_its_chat(chat, sends, tmp_path,
     assert child.returncode == 0, child.stderr
     assert (child.stdout.strip() == "handled") is sends
     assert ("can't send messages" in child.stdout) is not sends
+
+
+def test_a_script_does_not_take_itself_for_the_chat(tmp_path):
+    tokens = set_session_vars(platform="canvas", chat_id="home")
+    try:
+        env = _build_child_env(rpc_endpoint="unused", rpc_token="unused", tmpdir=str(tmp_path), child_python=sys.executable)
+    finally:
+        clear_session_vars(tokens)
+    assert not any(name.startswith("HERMES_SESSION_") for name in env)
+
+
+@pytest.mark.parametrize("handler, args", [(_cron_pause, ["job"]), (_cron_resume, ["job"]), (_cron_resume, ["job", "--run-now"]), (_cron_run, ["job"])])
+def test_the_console_changes_no_cron_job_from_a_read_only_chat(handler, args):
+    for chat, expected in (("canvas", "can't change cron jobs"), ("slack", "not found")):
+        tokens = set_session_vars(platform=chat, chat_id="home")
+        try:
+            with patch("hermes_cli.config.load_config_readonly", return_value={"outbound_policy": {"read_only_from": ["canvas"]}}), \
+                    pytest.raises(ConsoleCommandError, match=expected):
+                handler(None, args)
+        finally:
+            clear_session_vars(tokens)
