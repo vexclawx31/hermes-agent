@@ -502,7 +502,9 @@ outbound_policy:
 
 In these chats `hermes send` is refused for every destination, and so is every `hermes cron` subcommand that changes something. Listing and checking jobs still works. The rule covers the terminal, `hermes console` and `execute_code` scripts, is read per command and needs no restart. Commands outside any chat, such as your own shell, aren't affected, and neither are the scheduler's deliveries. If the list or the `outbound_policy` section is malformed, the commands are refused in every chat. If `config.yaml` itself is broken, Hermes keeps using its last readable copy and that copy's list; without such a copy, the commands are refused in every chat. So test a refusal after changing the setting.
 
-This is a safeguard, not a wall. A command can still send if it drops the session variables, uses another profile (`hermes -p`), calls the platform with its own token, or goes through `hermes webhook subscribe`, Kanban notifications or a nested `hermes chat`. A plugin's own tools aren't covered; the plugin has to refuse them.
+Platform names in `outbound_policy` may be written in any case and with or without the plugin suffix (`slack`, `Slack`, `slack-platform`). If a platform appears twice, `enforce` wins. While any platform is set to `enforce`, a send to a platform Hermes doesn't know is refused.
+
+This is a safeguard, not a wall. The policy is read live from `config.yaml`, so an agent that can write files can switch it off. A command can still send if it drops the session variables, uses another profile (`hermes -p`), calls the platform with its own token, or goes through `hermes webhook subscribe`, Kanban notifications or a nested `hermes chat`. A plugin's own tools aren't covered; the plugin has to refuse them.
 
 ## File Write Safety [#file-write-safety]
 

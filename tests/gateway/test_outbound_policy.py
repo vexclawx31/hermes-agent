@@ -230,6 +230,44 @@ def test_enforce_without_plugin_refuses():
     assert sent == []
 
 
+# ---- one platform, several spellings
+
+@pytest.mark.parametrize("asked, configured", [
+    ("slack-platform", "slack"), ("Slack-Platform ", "slack"), ("slack", "slack-platform"), ("SLACK", "Slack")])
+def test_every_spelling_of_a_platform_meets_its_policy(asked, configured):
+    calls, config = [], {"outbound_policy": {configured: "enforce"}}
+    with patch("hermes_cli.plugins.invoke_hook", side_effect=_hook([{"allow": False, "reason": "not a member"}], calls)):
+        answer = op.authorize_outbound(asked, action="send", chat_id=SLACK_CHANNEL, path="cron", cron_job_id="j", config=config)
+    assert answer == "Refusing to send to slack: not a member"
+    assert [call["platform"] for call in calls] == ["slack"]
+
+
+def test_two_spellings_in_the_settings_keep_the_stricter_one():
+    for section in ({"slack": "audit", "slack-platform": "enforce"}, {"slack-platform": "enforce", "slack": "audit"}):
+        assert op.policy_mode("slack", {"outbound_policy": section}) == "enforce"
+
+
+def test_an_unknown_platform_is_refused_only_while_something_is_enforced():
+    def ask(section):
+        with patch("hermes_cli.plugins.invoke_hook", side_effect=_hook([{"allow": True}])):
+            return op.authorize_outbound("nonsense", action="send", chat_id="1", path="cron", config={"outbound_policy": section})
+    assert "unknown platform" in ask({"slack": "enforce"})
+    assert "unknown platform" in ask({"slack": "tpyo"})
+    assert ask({"slack": "audit"}) is None and ask({}) is None and ask(None) is None
+
+
+def test_a_known_platform_without_a_policy_is_still_not_asked():
+    calls = []
+    with patch("hermes_cli.plugins.invoke_hook", side_effect=_hook([], calls)):
+        assert op.authorize_outbound("telegram", action="send", chat_id="1", path="core", config=_cfg("enforce")) is None
+    assert calls == []
+
+
+def test_another_spelling_in_the_send_command_is_checked_too():
+    result, sent, resolved, _calls = _send(f"slack-platform:{SLACK_CHANNEL}", "enforce", lambda _k: [{"allow": False, "reason": "no"}])
+    assert "error" in result and sent == [] and resolved == []
+
+
 # ---- read_only_from: chats whose commands may not send
 
 def _sent_from(chat, config, targets=("slack:" + SLACK_CHANNEL,)):
@@ -258,6 +296,15 @@ def test_a_read_only_chat_sends_nowhere():
     ("", {"outbound_policy": {"read_only_from": ["canvas"]}}), ("", {"outbound_policy": {"read_only_from": "broken"}})])
 def test_every_other_chat_and_a_plain_shell_still_send(chat, config):
     assert _sent_from(chat, config)[1] == ["slack:" + SLACK_CHANNEL]
+
+
+@pytest.mark.parametrize("name", ["slack-platform", " Slack "])
+def test_a_read_only_chat_may_be_listed_in_any_spelling(name):
+    assert _sent_from("slack", {"outbound_policy": {"read_only_from": [name]}})[1] == []
+
+
+def test_a_plugin_chat_is_listed_by_its_manifest_name_too():
+    assert _sent_from("canvas", {"outbound_policy": {"read_only_from": ["canvas-platform"]}})[1] == []
 
 
 @pytest.mark.parametrize("value", ["canvas", ["canvas", 7], [""], {"canvas": True}, True])
