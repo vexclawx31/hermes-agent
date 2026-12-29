@@ -25,6 +25,9 @@ drop that variable, name another profile (``hermes -p``, whose own policy then c
 send in other ways (``hermes webhook subscribe``, kanban notifications, a nested ``hermes chat``). The scheduler's own
 deliveries aren't affected.
 
+Platform names are brought to one form (:func:`canonical_platform`) before anything is looked up or asked. The settings are
+read live: an agent that can write files can switch the policy off.
+
 Callers bind what they know, never what a caller claims: ``path`` is ``"core"`` for send_message_tool and
 ``"cron"`` only from the scheduler, which also passes the job id and the configured delivery target.
 """
@@ -67,7 +70,7 @@ def read_only_chat_refusal(config: Optional[dict] = None, action: str = "send me
         names = section.get("read_only_from") if isinstance(section, dict) else section
         valid = names is None or (isinstance(section, dict) and isinstance(names, list)
                                   and all(isinstance(name, str) and name.strip() for name in names))
-        listed = valid and chat in {name.strip().lower() for name in names or ()}
+        listed = valid and canonical_platform(chat) in {canonical_platform(name) for name in names or ()}
     except Exception:
         logger.exception("outbound policy: config unreadable; every chat is read-only")
         valid = listed = False
@@ -77,9 +80,32 @@ def read_only_chat_refusal(config: Optional[dict] = None, action: str = "send me
     return f"Refused: commands run from {chat} can't {action}. Nothing was sent or changed."
 
 
+def canonical_platform(name: Any) -> str:
+    """The one form of a platform's name: the platform it resolves to. A name that doesn't resolve may still be the
+    manifest name of a plugin that isn't loaded in this process (``canvas-platform``), so it loses that suffix."""
+    from gateway.config import platform_value  # health: allow PLC0415 -- 0.3 s for `hermes cron`, which imports this module
+    name = platform_value(name)
+    while not _is_known(name) and name.endswith("-platform"):
+        name = platform_value(name.removesuffix("-platform"))
+    return known.value if (known := _platform(name)) else name
+
+
+def _platform(name: str) -> Any:
+    from gateway.config import Platform  # health: allow PLC0415 -- as in canonical_platform
+    try:
+        return Platform(name)
+    except ValueError:
+        return None
+
+
+def _is_known(name: str) -> bool:
+    return _platform(name) is not None
+
+
 def policy_mode(platform_name: str, config: Optional[dict] = None) -> Optional[str]:
-    """The configured mode for ``platform_name``; None when unset. A malformed value fails closed to enforce."""
-    platform_name = str(platform_name or "").strip().lower()
+    """The configured mode for ``platform_name``, in any spelling; None when unset. A malformed value fails closed to
+    enforce, and so does an unknown platform while any platform is on enforce."""
+    platform_name = canonical_platform(platform_name)
     try:
         section = _section(config)
     except Exception:
@@ -89,10 +115,12 @@ def policy_mode(platform_name: str, config: Optional[dict] = None) -> Optional[s
         return None
     if not isinstance(section, dict):
         return "enforce"
-    value = section.get(platform_name)
-    if value is None:
-        return None
-    return value if value in MODES else "enforce"
+    modes = {name: value if value in MODES else "enforce" for name, value in section.items()
+             if name != "read_only_from" and value is not None}
+    if "enforce" in modes.values() and not _is_known(platform_name):
+        return "enforce"
+    own = {mode for name, mode in modes.items() if canonical_platform(name) == platform_name}
+    return "enforce" if "enforce" in own else next(iter(own), None)
 
 
 def _text_hash(text: Any) -> str:
@@ -117,10 +145,13 @@ def authorize_outbound(
     ``stage`` is ``"target"`` for a raw target before any resolution (a Slack user target must be refused before
     user->DM resolution opens a conversation) and ``"resolved"`` for the final destination.
     """
-    platform_name = str(platform_name or "").strip().lower()  # cron keeps the case the user typed
+    asked, platform_name = platform_name, canonical_platform(platform_name)  # cron keeps what the user typed
     mode = policy_mode(platform_name, config)
     if mode is None:
         return None
+    if mode == "enforce" and not _is_known(platform_name):
+        logger.warning("outbound policy refused: %s to the unknown platform %r", action, asked)
+        return f"Refusing to send to {asked}: unknown platform, and an outbound policy is enforced"
     problem: Optional[str] = None
     try:
         from hermes_cli.plugins import invoke_hook
