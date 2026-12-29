@@ -41,6 +41,7 @@ from cron.jobs_normalize import (
     _normalize_base_url, _normalize_context_from, _normalize_failure_deliver, _normalize_job_optional_text,
 )
 from cron import jobs_time
+from cron.made_in import chat_now
 from cron.scheduler_ownership import _claim_owner_is_dead
 from cron import extra_fire, jobs_error_text, store_health
 from typing import Optional, Dict, List, Any, Callable, Set, Tuple, Union, Collection
@@ -426,7 +427,7 @@ def fire_claim_fence(job_id: str, *, expected_owner: str):
 
 # Fields that must never change after creation: ``id`` is a path component under OUTPUT_DIR, so an
 # update could leak ``../escape``/absolute/nested values into output writes/deletes.
-_IMMUTABLE_JOB_FIELDS = frozenset({"id", "paused_draft"})
+_IMMUTABLE_JOB_FIELDS = frozenset({"id", "paused_draft", "made_in"})
 
 
 def _job_output_dir(job_id: str) -> Path:
@@ -1911,7 +1912,7 @@ def create_job(
         ("failure_deliver", f["failure_deliver"]), ("interpreter", f["interpreter"]),
         ("timezone", f["timezone"]), ("grace_minutes", f["grace_minutes"]),
         ("catch_up", f["catch_up"]), ("wrap_response", f["wrap_response"]),
-        ("paused_draft", _paused_draft),
+        ("paused_draft", _paused_draft), ("made_in", chat_now() or None),
     ):
         if value is not None:
             job[key] = value

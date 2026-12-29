@@ -50,6 +50,7 @@ from hermes_cli.config_backend import ConfigBackendUnavailable
 from hermes_cli.fallback_config import get_fallback_chain, scoped_fallback_chain
 from hermes_time import now as _hermes_now, safe_strftime
 from cron.scheduler_refusals import clear_refusal_notice, notify_silent_refusals
+from cron.made_in import keeps_chat_limits
 from cron.scheduler_run_scope import _CronRunScope  # per-run ContextVar scope (sibling split)
 from agent.memory_provider import ctx_bound
 from agent.session_activity import AwakeIdleMeter
@@ -2332,6 +2333,7 @@ class _FireAudit:
 
 
 
+@keeps_chat_limits
 def run_job(
     job: dict, *, defer_agent_teardown: Optional[list] = None, extra_prompt: Optional[str] = None,
     cancel_event: Optional[_CancelEventLike] = None, execution_id: Optional[str] = None,

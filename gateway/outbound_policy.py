@@ -64,24 +64,25 @@ def _section(config: Optional[dict] = None) -> Any:
 
 
 def read_only_chat_refusal(config: Optional[dict] = None, action: str = "send messages") -> Optional[str]:
-    """Why the chat this command runs in may not do *action* (``read_only_from``), None when it may. A process outside any
-    chat may. A config without a readable copy, a section that isn't a mapping or a value that isn't a list of names refuses in every
+    """Why the chat this command runs in may not do *action* (``read_only_from``), None when it may. A running job counts
+    as the chat it was made in. A process outside any chat may. A config without a readable copy, a section that isn't a mapping or a value that isn't a list of names refuses in every
     chat."""
     from gateway.session_context import get_session_env
-    chat = (get_session_env("HERMES_SESSION_PLATFORM", "") or get_session_env(COMMAND_CHAT_ENV, "")).strip().lower()
-    if not chat:
+    chats = {name.strip().lower() for var in ("HERMES_SESSION_PLATFORM", COMMAND_CHAT_ENV) if (name := get_session_env(var, "")).strip()}
+    if not chats:
         return None
     try:
         section = _section(config)
         names = section.get("read_only_from") if isinstance(section, dict) else section
         valid = names is None or (isinstance(section, dict) and isinstance(names, list)
                                   and all(isinstance(name, str) and name.strip() for name in names))
-        listed = valid and canonical_platform(chat) in {canonical_platform(name) for name in names or ()}
+        listed = valid and bool({canonical_platform(chat) for chat in chats} & {canonical_platform(name) for name in names or ()})
     except Exception:
         logger.exception("outbound policy: config unreadable; every chat is read-only")
         valid = listed = False
     if valid and not listed:
         return None
+    chat = " / ".join(sorted(chats))
     logger.warning("outbound policy refused: %s from the chat platform %s", action, chat)
     return f"Refused: commands run from {chat} can't {action}. Nothing was sent or changed."
 

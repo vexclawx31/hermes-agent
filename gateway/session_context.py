@@ -106,13 +106,13 @@ _CRON_AUTO_DELIVER_THREAD_ID = ContextVar("HERMES_CRON_AUTO_DELIVER_THREAD_ID", 
 
 # The chat platform a scheduled job was made in, while it runs: its commands keep that chat's limits
 # (``outbound_policy.read_only_from``) although the run has no chat of its own.
-_COMMAND_CHAT = ContextVar("HERMES_COMMAND_CHAT", default=_UNSET)
+COMMAND_CHAT = ContextVar("HERMES_COMMAND_CHAT", default=_UNSET)
 
 # Legacy env-var name -> ContextVar for get_session_env (_SESSION_ASYNC_DELIVERY deliberately
 # absent: it is a bool capability, read via async_delivery_supported).
 _VAR_MAP = {var.name: var for var in (
     *_SESSION_VARS, _CRON_AUTO_DELIVER_PLATFORM, _CRON_AUTO_DELIVER_CHAT_ID,
-    _CRON_AUTO_DELIVER_THREAD_ID, _COMMAND_CHAT,
+    _CRON_AUTO_DELIVER_THREAD_ID, COMMAND_CHAT,
 )}
 
 
