@@ -491,6 +491,19 @@ Safety rules:
 Useful flags: `--days N` (history window, default 90), `--min-count N`
 (minimum approvals to qualify, default 2), `--limit N`, and `--db PATH`.
 
+## Chats That Only Look Things Up (`outbound_policy.read_only_from`) [#read-only-chats]
+
+A list of chat platforms from which the agent's commands may not send messages or change cron jobs:
+
+```yaml
+outbound_policy:
+  read_only_from: [canvas]   # default: unset, every chat may send
+```
+
+In these chats `hermes send` is refused for every destination, and so is every `hermes cron` subcommand that changes something. Listing and checking jobs still works. The rule covers the terminal, `hermes console` and `execute_code` scripts, is read per command and needs no restart. Commands outside any chat, such as your own shell, aren't affected, and neither are the scheduler's deliveries. If the list or the `outbound_policy` section is malformed, the commands are refused in every chat. If `config.yaml` itself is broken, Hermes keeps using its last readable copy and that copy's list; without such a copy, the commands are refused in every chat. So test a refusal after changing the setting.
+
+This is a safeguard, not a wall. A command can still send if it drops the session variables, uses another profile (`hermes -p`), calls the platform with its own token, or goes through `hermes webhook subscribe`, Kanban notifications or a nested `hermes chat`. A plugin's own tools aren't covered; the plugin has to refuse them.
+
 ## File Write Safety [#file-write-safety]
 
 Before `write_file` or `patch` touches disk, Hermes checks the target path against a denylist and an optional sandbox. Blocked writes return an error to the agent immediately — **there is no approval prompt** and no way to override from the chat UI. The model may still claim the edit succeeded; when `display.file_mutation_verifier` is on (default), trust the [file-mutation verifier footer](./configuration.mdx#file-mutation-verifier) over the assistant's closing summary.

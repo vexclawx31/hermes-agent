@@ -8,6 +8,7 @@ Config (profile ``config.yaml``)::
 
     outbound_policy:
       slack: enforce   # or "audit"; unset = no policy (today's behaviour)
+      read_only_from: [canvas]   # chats whose commands may not send (``hermes send``) or change cron jobs; unset = none
 
 - unset: nothing is asked, the send proceeds (installations without a policy are unchanged);
 - ``audit``: the plugin is asked; a refusal (or no answer) is logged with a text hash and the send proceeds.
@@ -17,6 +18,13 @@ Config (profile ``config.yaml``)::
   The hook is bounded by ``plugins.hook_callback_timeout`` (a timeout is no verdict); setting that to ``<= 0`` turns
   the bound off, and a hung policy plugin then hangs the send instead of refusing it.
 
+``read_only_from`` is separate from the modes and covers every destination platform. It refuses ``hermes send`` and every
+``hermes cron`` subcommand that isn't only looking (a new or changed job could post), from the terminal and from
+``execute_code``, ``hermes console`` included; the command knows its chat from a variable it inherits. A safeguard, not a wall: a command can
+drop that variable, name another profile (``hermes -p``, whose own policy then counts), use the platform's token itself, or
+send in other ways (``hermes webhook subscribe``, kanban notifications, a nested ``hermes chat``). The scheduler's own
+deliveries aren't affected.
+
 Callers bind what they know, never what a caller claims: ``path`` is ``"core"`` for send_message_tool and
 ``"cron"`` only from the scheduler, which also passes the job id and the configured delivery target.
 """
@@ -25,6 +33,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import uuid
 from typing import Any, Optional
 
@@ -32,22 +41,50 @@ logger = logging.getLogger(__name__)
 
 HOOK = "authorize_outbound_send"
 MODES = ("audit", "enforce")
+COMMAND_CHAT_ENV = "HERMES_COMMAND_CHAT"  # the chat platform an ``execute_code`` script was started from
+
+
+def _section(config: Optional[dict] = None) -> Any:
+    """The ``outbound_policy`` section, None when unset. Raises when the profile's config can't be read."""
+    if config is None:
+        from hermes_cli.config import load_config_readonly
+        config = load_config_readonly()
+        if getattr(config, "fallback", None) == "defaults":  # FailedConfigRead: nothing of the file survived
+            raise config.read_error  # it does not raise by itself: defaults would read as "no policy"
+    return config.get("outbound_policy") if isinstance(config, dict) else None
+
+
+def read_only_chat_refusal(config: Optional[dict] = None, action: str = "send messages") -> Optional[str]:
+    """Why the chat this command runs in may not do *action* (``read_only_from``), None when it may. A process outside any
+    chat may. A config without a readable copy, a section that isn't a mapping or a value that isn't a list of names refuses in every
+    chat."""
+    from gateway.session_context import get_session_env
+    chat = (get_session_env("HERMES_SESSION_PLATFORM", "") or os.getenv(COMMAND_CHAT_ENV, "")).strip().lower()
+    if not chat:
+        return None
+    try:
+        section = _section(config)
+        names = section.get("read_only_from") if isinstance(section, dict) else section
+        valid = names is None or (isinstance(section, dict) and isinstance(names, list)
+                                  and all(isinstance(name, str) and name.strip() for name in names))
+        listed = valid and chat in {name.strip().lower() for name in names or ()}
+    except Exception:
+        logger.exception("outbound policy: config unreadable; every chat is read-only")
+        valid = listed = False
+    if valid and not listed:
+        return None
+    logger.warning("outbound policy refused: %s from the chat platform %s", action, chat)
+    return f"Refused: commands run from {chat} can't {action}. Nothing was sent or changed."
 
 
 def policy_mode(platform_name: str, config: Optional[dict] = None) -> Optional[str]:
     """The configured mode for ``platform_name``; None when unset. A malformed value fails closed to enforce."""
     platform_name = str(platform_name or "").strip().lower()
-    if config is None:
-        try:
-            from hermes_cli.config import load_config_readonly
-            config = load_config_readonly()
-            if getattr(config, "fallback", None) == "defaults":  # FailedConfigRead: nothing of the file survived
-                raise config.read_error  # it does not raise by itself: defaults would read as "no policy"
-            config = config or {}
-        except Exception:
-            logger.exception("outbound policy: config unreadable; treating every platform as enforce")
-            return "enforce"
-    section = config.get("outbound_policy") if isinstance(config, dict) else None
+    try:
+        section = _section(config)
+    except Exception:
+        logger.exception("outbound policy: config unreadable; treating every platform as enforce")
+        return "enforce"
     if section is None:
         return None
     if not isinstance(section, dict):

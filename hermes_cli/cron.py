@@ -14,6 +14,7 @@ PROJECT_ROOT = Path(project_root_str())
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from gateway.outbound_policy import read_only_chat_refusal
 from hermes_cli.colors import Colors, color
 
 
@@ -1094,11 +1095,25 @@ _CRON_SUBCOMMANDS["add"] = _CRON_SUBCOMMANDS["create"]
 _CRON_SUBCOMMANDS["rm"] = _CRON_SUBCOMMANDS["delete"] = _CRON_SUBCOMMANDS["remove"]
 
 
+_LOOKING_SUBCOMMANDS = frozenset({"list", "status", "doctor", "runs", "history"})
+
+
+def _only_looks(subcmd: str, args) -> bool:
+    if subcmd == "incidents":
+        return getattr(args, "incident_action", "list") != "ack"
+    if subcmd == "notepad":
+        return getattr(args, "notepad_action", None) not in ("set", "delete")
+    return subcmd in _LOOKING_SUBCOMMANDS
+
+
 def cron_command(args):
     """Handle cron subcommands."""
-    subcmd = getattr(args, 'cron_command', None)
-    handler = _CRON_SUBCOMMANDS.get("list" if subcmd is None else subcmd)
+    subcmd = getattr(args, 'cron_command', None) or "list"
+    handler = _CRON_SUBCOMMANDS.get(subcmd)
     if handler is not None:
+        if not _only_looks(subcmd, args) and (refusal := read_only_chat_refusal(action="change cron jobs")):
+            print(color(f"✗ {refusal}", Colors.RED))
+            return 1
         return handler(args)
     print(f"Unknown cron command: {subcmd}\n"
           "Usage: hermes cron [list|create|edit|pause|resume|run|cancel|remove|status|runs|doctor|tick]")
