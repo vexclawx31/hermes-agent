@@ -2,6 +2,8 @@
 
 import asyncio
 import json
+from pathlib import Path
+import shlex
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -9,6 +11,11 @@ from unittest.mock import patch
 
 import pytest
 
+from approval.context import reset_current_session_key, set_current_session_key
+from cron.jobs import create_job, get_job, update_job
+from cron.made_in import keeps_chat_limits
+from cron.scheduler import run_job
+from cron.scheduler_run_scope import _CronRunScope
 from gateway.config import Platform
 from gateway import outbound_policy as op
 from gateway.outbound.send import send_message_tool
@@ -16,7 +23,11 @@ from gateway.platform_registry import PlatformEntry, platform_registry
 from gateway.session_context import clear_session_vars, set_session_vars
 from hermes_cli.console_engine import ConsoleCommandError, _cron_pause, _cron_resume, _cron_run
 from hermes_cli.cron import cron_command
+from hermes_constants import get_hermes_home
 from tools.code_execution_env import _build_child_env
+from tools.code_execution_tool import execute_code
+from tools.code_kernel import shutdown_all_kernels
+from tools.cronjob_tools import cronjob
 
 SLACK_CHANNEL = "C0123456789"
 SLACK_USER = "U0123456789"
@@ -424,6 +435,134 @@ def test_a_script_that_execute_code_starts_knows_its_chat(chat, sends, tmp_path,
     assert child.returncode == 0, child.stderr
     assert (child.stdout.strip() == "handled") is sends
     assert ("can't send messages" in child.stdout) is not sends
+
+
+_ONE_COMMAND = "from gateway.outbound_policy import read_only_chat_refusal as asked; print(asked() or 'may send')"
+
+
+@pytest.fixture
+def one_shell(tmp_path):
+    from terminal_backends.local import LocalEnvironment
+    shell = LocalEnvironment(cwd=str(tmp_path), timeout=60)
+    shell.init_session()
+    yield shell
+    shell.cleanup()
+
+
+def _job_made_in(chat, **fields):
+    """A stored job, made in *chat* as the gateway binds a turn there; Canvas can't receive later messages, so its jobs have no ``origin``."""
+    tokens = set_session_vars(platform=chat, chat_id="home", async_delivery=chat != "canvas") if chat else []
+    try:
+        made = json.loads(cronjob(action="create", schedule="every 2h", deliver="local", **fields))
+    finally:
+        clear_session_vars(tokens)
+    return get_job(made["job_id"])
+
+
+def _change_from_slack(job, **fields):
+    tokens = set_session_vars(platform="slack", chat_id="home")
+    try:
+        assert json.loads(cronjob(action="update", job_id=job["id"], **fields))["success"]
+    finally:
+        clear_session_vars(tokens)
+    return get_job(job["id"])
+
+
+@pytest.mark.platforms("posix")
+def test_a_running_job_keeps_the_limits_of_the_chat_it_was_made_in(tmp_path, one_shell):
+    """In the scheduler's process, in its shell's commands and in its scripts. One shell serves all jobs, so none may inherit another's."""
+    (get_hermes_home() / "config.yaml").write_text(json.dumps({"outbound_policy": {"read_only_from": ["canvas"]}}))
+    root = str(Path(op.__file__).parents[1])
+
+    @keeps_chat_limits
+    def run(job):
+        scope = _CronRunScope(job, job["id"], "run")
+        scope.enter()
+        try:
+            command = one_shell.execute(f"cd {shlex.quote(root)} && {shlex.quote(sys.executable)} -c {shlex.quote(_ONE_COMMAND)}")["output"]
+            env = _build_child_env(rpc_endpoint="unused", rpc_token="unused", tmpdir=str(tmp_path), child_python=sys.executable)
+            return op.read_only_chat_refusal(), command, env
+        finally:
+            scope.exit()
+
+    for made_in, sends in (("canvas", False), ("slack", True), ("canvas", False), (None, True)):
+        here, command, env = run(_job_made_in(made_in, prompt="report"))
+        script = subprocess.run([sys.executable, "-c", _ONE_COMMAND], env=env, cwd=root, capture_output=True, text=True, timeout=60, check=True).stdout
+        assert (here is None) is sends
+        assert ("may send" in command, "may send" in script) == (sends, sends), (made_in, command, script)
+    assert op.read_only_chat_refusal() is None  # Nothing is left behind.
+
+
+def test_a_job_changed_elsewhere_keeps_the_chat_it_was_made_in():
+    """Its own script included, which runs before the agent or instead of it, and also when a person in the other chat starts it."""
+    (get_hermes_home() / "config.yaml").write_text(json.dumps({"outbound_policy": {"read_only_from": ["canvas"]}}))
+    scripts = get_hermes_home() / "scripts"
+    scripts.mkdir()
+    (scripts / "send.py").write_text(f"import sys; sys.path.insert(0, {str(Path(op.__file__).parents[1])!r})\n{_ONE_COMMAND}")
+    for made_in, sends in (("canvas", False), ("slack", True)):
+        job = _change_from_slack(_job_made_in(made_in, prompt="report"), prompt="another report", script="send.py", no_agent=True)
+        with pytest.raises(ValueError, match="made_in"):
+            update_job(job["id"], {"made_in": "slack"})
+        for started_in in (None, "slack"):
+            tokens = set_session_vars(platform=started_in, chat_id="home") if started_in else []
+            ok, output, _, error = run_job(job)
+            clear_session_vars(tokens)
+            assert ok, error
+            assert ("may send" in output) is sends, output
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("job_first", [True, False])
+@pytest.mark.parametrize("made_in, started_in", [("canvas", "slack"), ("slack", "canvas"), (None, "canvas")])
+def test_a_job_and_the_chat_that_starts_it_never_share_a_python_process(made_in, started_in, job_first):
+    """Its environment is fixed when it starts: the job would get the chat's freedom, or the chat the job's limits."""
+    (get_hermes_home() / "config.yaml").write_text(json.dumps({"outbound_policy": {"read_only_from": ["canvas"]}, "terminal": {"backend": "local"},
+                                                                    "approvals": {"mode": "off", "cron_mode": "approve"}}))
+    job = _job_made_in(made_in, prompt="report")
+    cell = f"import sys; sys.path.insert(0, {str(Path(op.__file__).parents[1])!r})\n{_ONE_COMMAND}"
+
+    @keeps_chat_limits
+    def in_the_run(job):
+        scope = _CronRunScope(job, job["id"], "run")
+        scope.enter()
+        try:
+            return execute_code(cell, task_id=scope.task_id)
+        finally:
+            scope.exit()
+
+    def in_the_chat():
+        tokens = set_session_vars(platform=started_in, chat_id="home")
+        try:
+            return execute_code(cell, task_id="turn")
+        finally:
+            clear_session_vars(tokens)
+
+    token = set_current_session_key("agent:main:chat:dm:home")
+    try:
+        if job_first:
+            run, chat = in_the_run(job), in_the_chat()
+        else:
+            chat, run = in_the_chat(), in_the_run(job)
+    finally:
+        reset_current_session_key(token)
+        shutdown_all_kernels()
+    assert ("Refused" in chat, "Refused" in run) == (started_in == "canvas", made_in == "canvas"), (chat, run)
+    assert ("may send" in chat, "may send" in run) == (started_in != "canvas", made_in != "canvas"), (chat, run)
+
+
+def test_where_a_job_was_made_without_a_bound_turn():
+    """A slash command such as ``/suggestions accept`` names the chat only in ``origin``; a running job passes its own chat on."""
+    where = {"platform": "canvas", "chat_id": "home"}
+    assert create_job(prompt="x", schedule="every 2h", origin=where)["made_in"] == "canvas"
+    made = keeps_chat_limits(lambda job: create_job(prompt="x", schedule="every 2h"))({"made_in": "canvas"})
+    assert made["made_in"] == "canvas"
+    assert "made_in" not in create_job(prompt="x", schedule="every 2h")
+
+
+def test_a_job_from_before_the_field_existed_is_not_limited():
+    (get_hermes_home() / "config.yaml").write_text(json.dumps({"outbound_policy": {"read_only_from": ["canvas"]}}))
+    old = {"id": "j", "prompt": "canvas", "origin": {"platform": "canvas", "chat_id": "home"}}
+    assert keeps_chat_limits(lambda job: op.read_only_chat_refusal())(old) is None
 
 
 def test_a_script_does_not_take_itself_for_the_chat(tmp_path):

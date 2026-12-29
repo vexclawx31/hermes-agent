@@ -53,7 +53,7 @@ class Chat:
 
     def tool(self, **args):
         tokens = set_session_vars(platform=self.platform, chat_id="home", chat_type=self.kind, user_id=self.person,
-                                  sender_id=self.person, session_id="talk", session_key=KEY)
+                                  sender_id=self.person, session_id="talk", session_key=KEY, async_delivery=False)  # As Canvas declares.
         try:
             return json.loads(cronjob_tools.registry.dispatch("cronjob_manage", args, session_id="talk"))
         finally:
@@ -76,7 +76,7 @@ def test_a_report_to_a_channel_the_person_named(chat):
     assert made["success"], made
     job = get_job(made["job_id"])
     assert job["deliver"] == f"slack:{TEAM}"
-    assert (job["origin"]["platform"], job["origin"]["user_id"]) == ("canvas", "jo")
+    assert (job["origin"], job["made_in"]) == (None, "canvas")
     assert made["report_channel"]["name"] == "team-x" and "#team-x" in made["tell_the_person"]
     assert [question["path"] for question in chat.asked] == ["cron"]
 
