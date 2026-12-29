@@ -16,6 +16,7 @@ import unicodedata
 from pathlib import Path
 
 from agent.file_safety import deny_key, get_nt_namespace_error, is_pseudo_filesystem_write_path
+from approval.answer_from import protected_turn
 from hermes_constants import get_hermes_home, named_profile_home
 from tools.builtin.files import state as file_state
 from tools.builtin.files.binary import (
@@ -294,7 +295,6 @@ def _request_protected_instruction_approval(reasons: list[str], task_id: str = "
 
     try:
         import approval.gate as _approval
-        from approval.answer_from import protected_turn
         from approval.context import _fire_approval_hook, get_current_session_key
         from approval.gateway_wait import _await_gateway_decision
         from approval.prompt import prompt_dangerous_approval

@@ -8637,6 +8637,20 @@ def test_config_set_yolo_global_scope_writes_approvals_mode(tmp_path, monkeypatc
     assert yaml.safe_load(cfg_path.read_text(encoding="utf-8-sig"))["approvals"]["mode"] == "manual"
 
 
+@pytest.mark.parametrize("params", [{"key": "approvals.mode", "value": "off"}, {"key": "yolo", "scope": "global"}])
+@pytest.mark.parametrize(("answer_from", "mode"), [("any", "off"), ("channel", "manual")])
+def test_config_set_loosens_approvals_only_where_any_client_may(tmp_path, monkeypatch, params, answer_from, mode):
+    import hermes_yaml as yaml
+
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(yaml.safe_dump({"approvals": {"mode": "manual", "answer_from": answer_from}}), encoding="utf-8")
+    monkeypatch.setattr(server, "_hermes_home", tmp_path)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    response = server.handle_request({"id": "1", "method": "config.set", "params": params})
+    assert ("error" in response) is (answer_from == "channel"), response
+    assert yaml.safe_load(cfg_path.read_text(encoding="utf-8-sig"))["approvals"]["mode"] == mode
+
+
 def test_config_get_approval_mode_uses_smart_default_when_key_is_missing(
     tmp_path, monkeypatch
 ):
