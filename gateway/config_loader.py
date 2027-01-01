@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Optional, TypeVar
 
-from gateway.config import UNAUTHORIZED_DM_BEHAVIORS, Platform, PlatformConfig, _coerce_dict, _dict_slot, _normalize_choice
+from gateway.config import UNAUTHORIZED_DM_BEHAVIORS, Platform, PlatformConfig, _coerce_dict, _dict_slot, _normalize_choice, platform_value
 
 # Logger name parity with the origin module: records stay under "gateway.config".
 logger = logging.getLogger("gateway.config")
@@ -157,11 +157,24 @@ def merge_platform_sections(yaml_cfg: dict, gateway_cfg: Any, gw_data: dict, *, 
     ``PlatformConfig.from_dict``. *also* names platforms whose ``gateway.<platform>`` shorthand counts
     even while no adapter is registered (a platform that left core, read before its plugin loads).
 
-    Every spelling ``Platform()`` accepts (``TELEGRAM``, ``Telegram``, ``telegram-platform``) folds into
-    the canonical key. Alias-spelled blocks merge first (in the order above), canonical ones after, so a
-    value at a canonical path, where the managed scope pins it, wins over every other spelling.
+    Every spelling of a platform (``TELEGRAM``, ``Telegram``, ``telegram-platform``; by name, so a catalog
+    platform whose plugin has not registered yet folds too) goes under its canonical key, including keys
+    already in *gw_data* (legacy gateway.json). Alias-spelled blocks merge first (in the order above),
+    canonical ones after, so a value at a canonical path, where the managed scope pins it, wins over every
+    other spelling.
     """
     platforms_data = _dict_slot(gw_data, "platforms")
+    for raw_name in [k for k in platforms_data if canonical_platform_key(k) != k]:
+        alias_block, plat_name = platforms_data.pop(raw_name), canonical_platform_key(raw_name)
+        kept = platforms_data.get(plat_name)
+        if not isinstance(alias_block, dict):
+            continue
+        kept = kept if isinstance(kept, dict) else {}
+        folded = {**alias_block, **kept}
+        extra = {**_coerce_dict(alias_block.get("extra")), **_coerce_dict(kept.get("extra"))}
+        if extra:
+            folded["extra"] = extra
+        platforms_data[plat_name] = folded
 
     def merge(source_platforms: Any, aliases: bool) -> None:
         if not isinstance(source_platforms, dict):
@@ -201,11 +214,9 @@ def _is_platform_name(key: Any) -> bool:
 
 
 def canonical_platform_key(key: Any) -> Any:
-    """``Platform(key).value`` for any spelling ``Platform()`` accepts; *key* unchanged otherwise."""
-    try:
-        return Platform(key).value
-    except (ValueError, AttributeError):
-        return key
+    """The canonical ``platforms`` key for *key* (:func:`gateway.config.platform_value`, by name alone: no
+    plugin needs to be registered); *key* unchanged when it names nothing."""
+    return platform_value(key) or key
 
 
 def platform_section(yaml_cfg: dict, name: str, gateway_platforms: Any) -> tuple:

@@ -86,6 +86,22 @@ def test_spellings_fold_into_one_block_and_the_canonical_one_wins():
     assert merged["telegram"]["extra"]["mode"] == "a"
 
 
+def test_a_catalog_platform_folds_before_its_plugin_registers():
+    # weixin left core: Platform("WEIXIN") fails until its catalog plugin registers, which the loader does
+    # only after this merge. The fold goes by name.
+    with pytest.raises(ValueError):
+        Platform("WEIXIN")
+    cfg = {"platforms": {"WEIXIN": {"allow_from": ["*"]}, "weixin": {"allow_from": ["111"]},
+                         "weixin-platform": {"allow_from": ["*"]}}}
+    assert merge_platform_sections(cfg, None, {}) == {"weixin": {"allow_from": ["111"]}}
+
+
+def test_alias_keys_already_in_gateway_json_fold_too():
+    gw_data = {"platforms": {"telegram": {"a": 1}, "TELEGRAM": {"allow_from": ["*"], "b": 2}}}
+    merged = merge_platform_sections({"platforms": {"telegram": {"allow_from": ["111"]}}}, None, gw_data)
+    assert merged == {"telegram": {"allow_from": ["111"], "a": 1, "b": 2}}
+
+
 def test_a_config_without_aliases_merges_as_before():
     cfg = {"platforms": {"telegram": {"allow_from": ["1"]}},
            "gateway": {"platforms": {"telegram": {"allow_from": ["0"], "x": 1}}, "telegram": {"allow_from": ["2"]}}}
