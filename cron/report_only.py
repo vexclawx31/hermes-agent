@@ -83,6 +83,7 @@ def may_read() -> bool:
         section = profile_config().get("cron")
         return isinstance(section, dict) and section.get("report_jobs_may_read") is True
     except Exception:
+        logger.exception("cron.report_jobs_may_read can't be read: such jobs read no channel")
         return False
 
 
