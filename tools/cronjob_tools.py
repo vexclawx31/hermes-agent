@@ -1161,8 +1161,11 @@ def cronjob(
     try:
         normalized = (action or "").strip().lower()
         if report_only.applies():
-            return report_only.answer(normalized, a, _action_create)
-        if read_channels:
+            answer = report_only.answer(normalized, a, _action_create)
+            if normalized in ("pause", "resume"):
+                _notify_provider_jobs_changed_safe()
+            return answer
+        if read_channels and report_only.may_read():
             return tool_error("read_channels works only from a chat on cron.reports_only_from", success=False)
         handler = _JOBLESS_ACTIONS.get(normalized)
         if handler is not None:

@@ -345,6 +345,41 @@ def test_the_tool_says_the_limits_up_front_and_only_where_they_hold(chat):
     assert _schema() == {}
 
 
+@pytest.mark.parametrize("names, says", [("canvas", "every chat"), (["canvas", 7], "every chat"), ([], None), (["canvas"], "these chats only: canvas")])
+def test_a_malformed_list_is_described_as_what_it_does(chat, names, says):
+    chat.config["cron"]["reports_only_from"] = names
+    assert (says in _schema()["description"].replace("From every", "every")) if says else _schema() == {}
+
+
+def test_a_pause_here_outlives_the_schedulers_own(chat, made):
+    """The scheduler lifts its own pause by itself once an unclear run is settled."""
+    pause_job(made, reason="scheduler")
+    chat.tool(action="pause", job_id=made)
+    assert get_job(made)["paused_reason"] == "paused from the chat it was made in"
+
+
+def test_an_outside_scheduler_hears_of_both(chat, made, monkeypatch):
+    told = []
+    monkeypatch.setattr(cronjob_tools, "_notify_provider_jobs_changed_safe", lambda: told.append(get_job(made)["enabled"]))
+    chat.tool(action="pause", job_id=made)
+    chat.tool(action="resume", job_id=made)
+    assert told == [False, True]
+
+
+def test_a_slow_answer_from_slack_does_not_shorten_the_wait(chat, monkeypatch):
+    chat.says("post it to #team-x")
+    clock = [datetime(2026, 12, 29, 8, 14).astimezone()]
+    monkeypatch.setattr("cron.jobs._hermes_now", lambda: clock[0])
+    monkeypatch.setattr(hermes_time, "now", lambda: clock[0])
+    answer = chat._answer
+
+    def slow(*args, **question):
+        clock[0] += timedelta(seconds=90)
+        return answer(*args, **question)
+    monkeypatch.setattr("hermes_cli.plugins.invoke_hook", slow)
+    assert "minutes away" in chat.create(schedule="20 8 * * *")["error"] and list_jobs() == []
+
+
 def _reads_while_running(job_id):
     return keeps_chat_limits(lambda job: job_reads())(get_job(job_id))
 
@@ -366,6 +401,23 @@ def test_a_channel_to_read_that_was_not_named_makes_no_job(chat, wanted):
     chat.config["cron"]["report_jobs_may_read"] = True
     chat.says("Every day, post the open steps to #team-x.")
     assert chat.create(read_channels=wanted)["success"] is False and list_jobs() == []
+
+
+@pytest.mark.parametrize("answer", [{"allow": False, "reason": "not a member"}, {"allow": True, "channel": {"name": "board-secret"}}])
+def test_a_channel_to_read_is_checked_like_the_report_channel(chat, answer):
+    chat.config["cron"]["report_jobs_may_read"] = True
+    chat.slack[OTHER] = answer
+    chat.says("Every day, sum up #team-x-other in #team-x.")
+    assert chat.create(read_channels=["slack:#team-x-other"])["success"] is False and list_jobs() == []
+
+
+@pytest.mark.parametrize("changer, reads", [({"platform": "canvas", "user_id": "jo"}, True), ({"platform": "telegram", "user_id": "jo"}, False), ("telegram", False)])
+def test_a_job_changed_or_started_from_another_chat_reads_nothing(chat, changer, reads):
+    chat.config["cron"]["report_jobs_may_read"] = True
+    chat.says("Every day, sum up #team-x-other in #team-x.")
+    job = chat.create(read_channels=["slack:#team-x-other"])["job_id"]
+    update_job(job, {"last_changed_by": changer})
+    assert bool(_reads_while_running(job)) is reads
 
 
 def test_reading_is_off_until_it_is_switched_on_and_stops_when_it_is_switched_off(chat):

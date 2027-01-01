@@ -29,6 +29,9 @@ def _reads_of(job: dict) -> tuple[str, ...]:
     reads = job.get("reads")
     if not isinstance(reads, list) or not all(isinstance(one, str) for one in reads):
         return ()
+    changer = job.get("last_changed_by")  # Who last edited it or started it by hand gets its channels only from the same chat.
+    if changer is not None and (not isinstance(changer, dict) or changer.get("platform") != job.get("made_in")):
+        return ()
     return tuple(reads) if may_read() and listed(str(job.get("made_in") or "")) else ()
 
 

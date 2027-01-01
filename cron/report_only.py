@@ -31,7 +31,7 @@ from typing import Any, Callable
 import hermes_time
 from cron.job_args import _changer_from_context
 from cron.jobs import (
-    compute_next_run, effective_job_state, list_jobs, parse_schedule, pause_job, resume_job,
+    _jobs_lock, compute_next_run, effective_job_state, list_jobs, parse_schedule, pause_job, resume_job,
 )
 from gateway import typed_words
 from gateway.channel_directory import load_directory
@@ -90,9 +90,11 @@ def tool_changes(schema: dict[str, Any]) -> dict[str, Any]:
     """What the job tool's description says in addition for an agent with the setting; nothing for any other agent."""
     section = profile_config().get("cron")
     names = section.get("reports_only_from") if isinstance(section, dict) else None
-    if not isinstance(names, list) or not names:
+    if names is None and isinstance(section, dict | None) or names == []:
         return {}
-    note = (f"\n\nFrom these chats only: {', '.join(map(str, names))}. Jobs report to one channel the person typed themselves. "
+    well_formed = isinstance(names, list) and all(isinstance(name, str) and name.strip() for name in names)
+    chats = f"From these chats only: {', '.join(names)}" if well_formed else "From every chat (cron.reports_only_from is malformed)"
+    note = (f"\n\n{chats}. Jobs report to one channel the person typed themselves. "
             f"The first run is at least {LEAD.seconds // 60} minutes away (say so at once if they want it sooner), any two runs "
             "at least one hour apart. Besides create, only list, pause and resume work, and only for jobs made there. "
             "Create takes nothing but prompt, skills, schedule, timezone, repeat, name and deliver: no wrap_response, "
@@ -122,6 +124,7 @@ def answer(action: str, args: dict[str, Any], store: Callable[[dict[str, Any]], 
 def _create(action: str, args: dict[str, Any], store: Callable[[dict[str, Any]], str]) -> str:
     channel = _checked(action, args)
     reads = _channels_to_read(args.get("read_channels"))
+    _check_schedule(args)  # Again: Slack's answers may have taken a while.
     stored = store({**args, "deliver": _target_of(channel), "reads": [_target_of(one) for one in reads] or None})
     result = json.loads(stored)
     if not result.get("success"):
@@ -174,20 +177,21 @@ def _pause(job_id: str) -> dict[str, Any]:
     job = _own(job_id)
     if effective_job_state(job) == "completed":
         raise _Refused("That job has finished; there is nothing left to pause.")
-    if effective_job_state(job) != "paused":
-        # A run missed during the pause isn't made up for: resuming must never post right away.
-        pause_job(job_id, reason="paused from the chat it was made in", skip_missed=True)
+    # Also when it is paused already: the scheduler lifts a pause of its own by itself, this one only the person ends.
+    # A run missed meanwhile isn't made up for: resuming must never post right away.
+    pause_job(job_id, reason="paused from the chat it was made in", skip_missed=True)
     running = " A run that has already started isn't stopped and may still post." if job.get("live_execution") else ""
     return {"job": _view(_own(job_id)), "tell_the_person": f"It is paused and can be resumed here.{running}"}
 
 
 def _resume(job_id: str) -> dict[str, Any]:
-    job = _own(job_id)
-    if effective_job_state(job) != "paused":
-        raise _Refused("That job isn't paused.")
-    _check_times(job["schedule"], job.get("timezone"))  # Also when another chat changed the schedule meanwhile.
-    pause_job(job_id, reason=job.get("paused_reason"), skip_missed=True)  # Another chat's pause may keep a missed run due.
-    resume_job(job_id)
+    with _jobs_lock():  # Nobody changes the schedule between the check and the resume.
+        job = _own(job_id)
+        if effective_job_state(job) != "paused":
+            raise _Refused("That job isn't paused.")
+        _check_times(job["schedule"], job.get("timezone"))  # Another chat may have changed it during the pause.
+        pause_job(job_id, reason=job.get("paused_reason"), skip_missed=True)  # Another chat's pause may keep a missed run due.
+        resume_job(job_id)
     return {"job": _view(_own(job_id)), "tell_the_person": "Say when it runs next. Runs missed during the pause are skipped."}
 
 
@@ -239,6 +243,8 @@ def _channels_to_read(wanted: Any) -> list[dict[str, Any]]:
     if not isinstance(wanted, list) or len(wanted) > _MAX_READ:
         raise _Refused(f"read_channels is a list of at most {_MAX_READ} channels, such as ['slack:#team'].")
     found = {_target_of(channel): channel for channel in map(_typed_channel, wanted)}
+    for channel in found.values():
+        _ask_policy(channel["platform"], channel)  # The bot is in it, and it still has the name the person will read.
     return list(found.values())
 
 
