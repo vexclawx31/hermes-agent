@@ -774,6 +774,7 @@ def _action_create(a: dict[str, Any]) -> str:
             pinned=bool(a["pinned"]),
             failure_deliver=_resolve_cron_context_deliver(_normalize_deliver_param(a["failure_deliver"])),
             catch_up=a["catch_up"], wrap_response=_wrap_response_override(a["wrap_response"]),
+            reads=a.get("reads"),  # Set by cron.report_only alone.
             **({"paused": a["paused"], "paused_reason": a["paused_reason"]}
                if a["paused"] is not False or a["paused_reason"] is not None else {}))
     except CronSchedulerRegistrationError as exc:
@@ -1153,13 +1154,16 @@ def cronjob(
     pinned: Optional[bool] = None,
     interpreter: Optional[str] = None,
     timezone: Optional[str] = None,
-    grace_minutes: Optional[int | str] = None) -> str:
+    grace_minutes: Optional[int | str] = None,
+    read_channels: Optional[list[str]] = None) -> str:
     """Unified cron job management tool."""
     a = dict(locals())
     try:
         normalized = (action or "").strip().lower()
         if report_only.applies():
-            return report_only.create(normalized, a, _action_create)
+            return report_only.answer(normalized, a, _action_create)
+        if read_channels:
+            return tool_error("read_channels works only from a chat on cron.reports_only_from", success=False)
         handler = _JOBLESS_ACTIONS.get(normalized)
         if handler is not None:
             return handler(a)
@@ -1331,7 +1335,8 @@ def check_cronjob_requirements() -> bool:
 _HANDLER_FORWARDED_ARGS = (
     "job_id", "prompt", "schedule", "name", "repeat", "deliver", "failure_deliver", "skill", "skills", "reason",
     "script", "context_from", "continuity", "enabled_toolsets", "workdir", "no_agent", "attach_to_session",
-    "paused_reason", "pinned", "timezone", "grace_minutes", "catch_up", "wrap_response")
+    "paused_reason", "pinned", "timezone", "grace_minutes", "catch_up", "wrap_response",
+    "read_channels")
 
 
 def _cronjob_handler(args, **kw):
@@ -1357,4 +1362,5 @@ registry.register(
     check_fn=check_cronjob_requirements,
     emoji="⏰",
     compat_args=(*_HANDLER_FORWARDED_ARGS, "include_disabled", "monitor_script", "monitor_url"),
+    dynamic_schema_overrides=lambda: report_only.tool_changes(CRONJOB_SCHEMA),
 )

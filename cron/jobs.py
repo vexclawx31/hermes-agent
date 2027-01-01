@@ -427,7 +427,7 @@ def fire_claim_fence(job_id: str, *, expected_owner: str):
 
 # Fields that must never change after creation: ``id`` is a path component under OUTPUT_DIR, so an
 # update could leak ``../escape``/absolute/nested values into output writes/deletes.
-_IMMUTABLE_JOB_FIELDS = frozenset({"id", "paused_draft", "made_in"})
+_IMMUTABLE_JOB_FIELDS = frozenset({"id", "paused_draft", "made_in", "reads"})
 
 
 def _job_output_dir(job_id: str) -> Path:
@@ -1812,6 +1812,7 @@ def create_job(
     timezone: Optional[str] = None,
     grace_minutes: Optional[int] = None,
     wrap_response: Optional[bool] = None,
+    reads: Optional[list[str]] = None,
     _paused_draft: Optional[dict[str, str]] = None,
 ) -> dict[str, Any]:
     """Create a new cron job and return the stored record.
@@ -1825,7 +1826,8 @@ def create_job(
     interpreter: absolute/``~`` Python for ``.py`` script/monitor_script, validated at run time
     (a venv can be rebuilt or moved after creation). timezone: IANA key pinning the schedule's
     wall clock (None/'' = inherit the profile zone). grace_minutes: catch-up window override
-    (0 = never catch up). wrap_response: None inherits cron.wrap_response, a bool overrides it."""
+    (0 = never catch up). wrap_response: None inherits cron.wrap_response, a bool overrides it.
+    reads: channels the job may read, checked by ``cron.report_only``."""
     validate_pause_options(paused, paused_reason)
     parsed_schedule = parse_schedule(schedule, timezone=jobs_time.normalize_timezone(timezone))
     # Normalize repeat: treat 0 or negative values as None (infinite). String forms
@@ -1913,6 +1915,7 @@ def create_job(
         ("timezone", f["timezone"]), ("grace_minutes", f["grace_minutes"]),
         ("catch_up", f["catch_up"]), ("wrap_response", f["wrap_response"]),
         ("paused_draft", _paused_draft), ("made_in", chat_now(origin) or None),
+        ("reads", reads or None),
     ):
         if value is not None:
             job[key] = value

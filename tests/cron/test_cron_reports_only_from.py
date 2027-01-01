@@ -11,7 +11,8 @@ import pytest
 
 import hermes_time
 from cron import scheduler
-from cron.jobs import create_job, get_job, list_jobs
+from cron.jobs import create_job, get_job, list_jobs, pause_job, update_job
+from cron.made_in import job_reads, keeps_chat_limits
 from gateway import typed_words
 from gateway.config import Platform, PlatformConfig
 from gateway.platforms.event import MessageEvent
@@ -80,13 +81,14 @@ def test_a_report_to_a_channel_the_person_named(chat):
     assert job["deliver"] == f"slack:{TEAM}"
     assert (job["origin"], job["made_in"]) == (None, "canvas")
     assert made["report_channel"]["name"] == "team-x" and "#team-x" in made["tell_the_person"]
+    assert made["report_text_or_task"] == "Report the open steps."
     assert [question["path"] for question in chat.asked] == ["cron"]
 
 
 @pytest.mark.parametrize("schedule, accepted", [
-    ("in 1h", True), ("in 59m", True), ("in 58m", False), ("in 5m", False), ("every 1h", True), ("every 59m", False), ("30m", False),
-    ("15 10 * * *", True), ("15 * * * *", False), ("*/30 * * * *", False), ("0,59 9 * * *", False), ("* 9 * * *", False), ("0 9 * * * 30", False)])
-def test_the_first_run_and_any_two_runs_are_an_hour_apart(chat, schedule, accepted, monkeypatch):
+    ("in 1h", True), ("in 5m", True), ("in 4m", False), ("every 1h", True), ("every 59m", False), ("30m", False),
+    ("15 10 * * *", True), ("19 8 * * *", True), ("15 8 * * *", False), ("18 * * * *", False), ("*/30 * * * *", False), ("0,59 9 * * *", False), ("* 9 * * *", False), ("0 9 * * * 30", False)])
+def test_the_first_run_is_five_minutes_away_and_any_two_runs_an_hour_apart(chat, schedule, accepted, monkeypatch):
     monkeypatch.setattr("cron.jobs._hermes_now", lambda: datetime(2026, 12, 29, 8, 14).astimezone())
     monkeypatch.setattr(hermes_time, "now", lambda: datetime(2026, 12, 29, 8, 14).astimezone())
     chat.says("post it to #team-x")
@@ -95,7 +97,7 @@ def test_the_first_run_and_any_two_runs_are_an_hour_apart(chat, schedule, accept
     assert len(list_jobs()) == accepted
 
 
-@pytest.mark.parametrize("ahead, accepted", [(timedelta(minutes=30), False), (timedelta(hours=2), True), (timedelta(days=-1), False)])
+@pytest.mark.parametrize("ahead, accepted", [(timedelta(minutes=4), False), (timedelta(minutes=6), True), (timedelta(days=-1), False)])
 def test_a_one_off_job_at_a_time(chat, ahead, accepted):
     chat.says("post it to #team-x")
     assert chat.create(schedule=(hermes_time.now() + ahead).isoformat())["success"] is accepted
@@ -128,9 +130,9 @@ def test_nothing_else_can_be_set(chat, args):
 
 @pytest.mark.parametrize("action", ["list", "update", "pause", "resume", "run", "run_now", "trigger", "cancel", "remove", ""])
 def test_other_jobs_stay_out_of_reach(chat, action):
-    job = create_job(prompt="Someone else's private job", schedule=DAILY, deliver="local")
+    job = create_job(prompt="Someone else's private job", schedule=DAILY, deliver="local", origin={"platform": "slack", "chat_id": "C1"})
     answer = chat.tool(action=action, job_id=job["id"], prompt="changed")
-    assert answer["success"] is False and "private job" not in json.dumps(answer)
+    assert answer["success"] is (action == "list") and "private job" not in json.dumps(answer) and not answer.get("jobs")
     assert get_job(job["id"]) == job
 
 
@@ -212,8 +214,9 @@ def test_the_channel_is_checked_again_at_delivery(chat, fact, listed, made_in, s
 def test_the_list_takes_any_spelling_of_the_platform(chat):
     chat.config["cron"]["reports_only_from"] = ["Canvas-Platform"]
     chat.says("post it to #team-x")
-    assert "only be created" in chat.tool(action="list")["error"]
+    assert "only be created" in chat.tool(action="remove", job_id="x")["error"]
     assert get_job(chat.create(deliver="slack-platform:#team-x")["job_id"])["deliver"] == f"slack:{TEAM}"
+    assert chat.tool(action="list")["count"] == 1
 
 
 def test_slacks_answer_decides(chat):
@@ -265,4 +268,119 @@ def test_jobs_through_the_tool_while_the_terminal_command_is_closed(chat, capsys
 @pytest.mark.parametrize("cron", [{"reports_only_from": "canvas"}, {"reports_only_from": ["canvas", 7]}, ["canvas"], {"reports_only_from": {}}])
 def test_a_malformed_setting_holds_for_every_chat(chat, cron):
     chat.platform, chat.config["cron"] = "telegram", cron
-    assert "only be created" in chat.tool(action="list")["error"]
+    assert "only be created" in chat.tool(action="run", job_id="x")["error"]
+
+
+@pytest.fixture
+def made(chat):
+    chat.says("Every day, post the open steps to #team-x.")
+    return chat.create()["job_id"]
+
+
+def test_the_jobs_made_here_are_listed_paused_and_resumed(chat, made):
+    create_job(prompt="Private", schedule=DAILY, deliver="local", origin={"platform": "slack", "chat_id": "C1"})
+    listed = chat.tool(action="list")
+    assert [(job["job_id"], job["channel_name"], job["text_or_task"]) for job in listed["jobs"]] == [(made, "team-x", "Report the open steps.")]
+    assert chat.tool(action="pause", job_id=made)["job"]["state"] == "paused" and not get_job(made)["enabled"]
+    assert chat.tool(action="list")["jobs"][0]["state"] == "paused"
+    assert chat.tool(action="resume", job_id=made)["job"]["state"] == "scheduled" and get_job(made)["enabled"]
+    assert "isn't paused" in chat.tool(action="resume", job_id=made)["error"]
+
+
+@pytest.mark.parametrize("action", ["update", "run", "run_now", "trigger", "cancel", "remove"])
+def test_nothing_else_is_done_to_a_job_made_here(chat, made, action):
+    before = get_job(made)
+    assert "only be created" in chat.tool(action=action, job_id=made, prompt="changed")["error"]
+    assert get_job(made) == before
+
+
+@pytest.mark.parametrize("paused_in", ["here", "elsewhere"])
+def test_a_resumed_job_never_makes_up_for_a_missed_run(chat, made, paused_in):
+    if paused_in == "here":
+        chat.tool(action="pause", job_id=made)
+    else:
+        pause_job(made)
+    update_job(made, {"next_run_at": (hermes_time.now() - timedelta(hours=3)).isoformat()})
+    assert chat.tool(action="resume", job_id=made)["success"]
+    assert datetime.fromisoformat(get_job(made)["next_run_at"]) - hermes_time.now() > timedelta(hours=23)
+
+
+def test_a_job_that_would_run_too_soon_stays_paused(chat):
+    chat.says("post it to #team-x")
+    once = chat.create(schedule="in 6m")["job_id"]
+    often = chat.create()["job_id"]
+    for job in (once, often):
+        chat.tool(action="pause", job_id=job)
+    soon = (hermes_time.now() + timedelta(minutes=2)).isoformat()
+    update_job(once, {"schedule": {**get_job(once)["schedule"], "run_at": soon}})
+    update_job(often, {"schedule": {"kind": "interval", "minutes": 5, "display": "every 5m"}})  # Changed in another chat.
+    for job, why in ((once, "minutes away"), (often, "one hour apart")):
+        assert why in chat.tool(action="resume", job_id=job)["error"] and not get_job(job)["enabled"]
+
+
+def test_a_finished_job_is_listed_but_not_paused(chat, made):
+    update_job(made, {"state": "completed", "enabled": False})
+    assert chat.tool(action="list")["jobs"][0]["state"] == "completed"
+    assert "has finished" in chat.tool(action="pause", job_id=made)["error"]
+
+
+@pytest.mark.parametrize("action", ["list", "pause", "resume"])
+@pytest.mark.parametrize("person, kind", [("", "dm"), ("jo", "group")])
+def test_own_jobs_too_need_a_known_person_in_a_private_chat(chat, made, action, person, kind):
+    chat.person, chat.kind = person, kind
+    assert "private chat" in chat.tool(action=action, job_id=made)["error"] and get_job(made)["enabled"]
+
+
+def _schema():
+    return cronjob_tools.registry.get_entry("cronjob_manage").dynamic_schema_overrides()
+
+
+def test_the_tool_says_the_limits_up_front_and_only_where_they_hold(chat):
+    assert "canvas" in _schema()["description"] and "5 minutes" in _schema()["description"]
+    assert "parameters" not in _schema()
+    chat.config["cron"]["report_jobs_may_read"] = True
+    assert "read_channels" in _schema()["parameters"]["properties"]
+    assert "read_channels" not in cronjob_tools.CRONJOB_SCHEMA["parameters"]["properties"]
+    chat.config["cron"] = {}
+    assert _schema() == {}
+
+
+def _reads_while_running(job_id):
+    return keeps_chat_limits(lambda job: job_reads())(get_job(job_id))
+
+
+def test_a_job_reads_only_channels_the_person_named(chat):
+    chat.config["cron"]["report_jobs_may_read"] = True
+    chat.says("Every day, sum up #team-x-other in #team-x.")
+    made = chat.create(read_channels=["slack:#team-x-other", f"slack:{OTHER}"])
+    assert made["success"] and "#team-x-other" in made["tell_the_person"], made
+    assert get_job(made["job_id"])["reads"] == [f"slack:{OTHER}"] == list(_reads_while_running(made["job_id"]))
+    assert job_reads() == ()
+    with pytest.raises(ValueError, match="reads"):
+        update_job(made["job_id"], {"reads": [f"slack:{TEAM}"]})
+    assert _reads_while_running(chat.create()["job_id"]) == ()
+
+
+@pytest.mark.parametrize("wanted", [["slack:#team-x-other"], ["slack"], "slack:#team-x", ["slack:#team-x"] * 6, [{"id": TEAM}], ["slack:C0UNKNOWN99"]])
+def test_a_channel_to_read_that_was_not_named_makes_no_job(chat, wanted):
+    chat.config["cron"]["report_jobs_may_read"] = True
+    chat.says("Every day, post the open steps to #team-x.")
+    assert chat.create(read_channels=wanted)["success"] is False and list_jobs() == []
+
+
+def test_reading_is_off_until_it_is_switched_on_and_stops_when_it_is_switched_off(chat):
+    chat.says("Every day, sum up #team-x-other in #team-x.")
+    for value in (False, None, "true", 1):
+        chat.config["cron"]["report_jobs_may_read"] = value
+        assert "can't read channels" in chat.create(read_channels=["slack:#team-x-other"])["error"]
+    chat.config["cron"]["report_jobs_may_read"] = True
+    job = chat.create(read_channels=["slack:#team-x-other"])["job_id"]
+    chat.config["cron"]["report_jobs_may_read"] = False
+    assert _reads_while_running(job) == ()
+
+
+def test_other_chats_cannot_give_a_job_channels_to_read(chat):
+    chat.platform, chat.config["cron"]["report_jobs_may_read"] = "telegram", True
+    assert "only from a chat" in chat.create(deliver="local", read_channels=["slack:#team-x"])["error"]
+    job = create_job(prompt="x", schedule=DAILY, reads=[f"slack:{TEAM}"], origin={"platform": "telegram", "chat_id": "1"})
+    assert _reads_while_running(job["id"]) == ()

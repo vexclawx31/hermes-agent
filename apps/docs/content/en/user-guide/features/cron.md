@@ -505,17 +505,25 @@ cron:
 
 From such a chat:
 
-- Jobs can be created, nothing else. Listing, changing, running and removing them works from another chat.
+- Jobs can be created. Jobs made in such a chat can also be listed, paused and resumed there, by any person who may use that platform; other jobs aren't shown. Changing, running and removing works from another chat. Pausing doesn't stop a run that has already started. A resumed job skips the runs it missed.
 - It must be a private chat, and one known person must have sent the message. That person is stored as the job's creator.
 - The report goes to exactly one channel, given by its exact name or ID. The person must have named it in this conversation, as `#name`, by its ID or link, or by a bare name that contains a hyphen, underscore or digit. Only messages the chat's own channel delivered count, without attachments and quotes. They are kept in memory, so after a gateway restart the person has to name the channel again. The job stores the ID; direct messages and threads are refused.
 - `outbound_policy` must be on `enforce` for the channel's platform. The policy is asked before the job is stored, and again at each delivery.
 - The channel must be known to stay inside the organization. If it is shared outside, about to be, or the policy plugin doesn't say, the job is refused; ask for it in the channel's own platform instead. This is checked again at each delivery, also when someone has changed the job from another chat: a refused report isn't sent, and the job shows a delivery error.
-- The first run is at least one hour away, and any two runs are at least one hour apart, except when a missed run is caught up after downtime. One-off jobs are allowed.
+- The first run, also after a pause, is at least five minutes away, so that the person can read what was scheduled and stop it. Any two runs are at least one hour apart, except when a missed run is caught up after downtime. One-off jobs are allowed.
 - No scripts, monitors, links to other jobs, own tool list, separate failure channel or manual run.
 
 A malformed list applies this to every chat, and to the deliveries of jobs made in any chat, and so does a broken `config.yaml` without a readable last copy.
 
-What this can't do: a job told to "say exactly this" posts that sentence, an hour later at the earliest. Whether a channel is shared is as fresh as the policy plugin's answer; guest accounts in an internal channel don't count as sharing. If the platform becomes unreachable right after the check, the report goes out on reconnection without a second one. After downtime, a missed run may be caught up shortly before the next one. The job runs with the agent's normal cron tools, so what its prompt can read or change there is decided by those. The rule covers the job tool. Set `outbound_policy.read_only_from` for the same chat as well: it closes `hermes cron` in the chat's terminal, and `hermes send` and `hermes cron` for the jobs made there while they run, even if someone changes them from another chat later. An agent that can write files or change its settings there can still go around both.
+### Jobs that read channels (`cron.report_jobs_may_read`)
+
+Off by default. With `report_jobs_may_read: true` a job made in such a chat can name up to five channels to read (`read_channels`). The person must have named each one in the conversation, like the report channel. The list is stored with the job and can't be changed afterwards. While the job runs, a plugin can ask `cron.made_in.job_reads()` for it; the core itself reads no channel. Switching the setting off takes the channels away from existing jobs at their next run.
+
+Nobody watches such a run: what it reads can end up in the report, in front of other members than those of the channel it came from, and a message in that channel can try to steer it. Someone who may change jobs in another chat can change its prompt and keep the channels.
+
+### Limits
+
+What this can't do: a job told to "say exactly this" posts that sentence, five minutes later at the earliest. Whether a channel is shared is as fresh as the policy plugin's answer; guest accounts in an internal channel don't count as sharing. If the platform becomes unreachable right after the check, the report goes out on reconnection without a second one. After downtime, a missed run may be caught up shortly before the next one. The job runs with the agent's normal cron tools, so what its prompt can read or change there is decided by those. The rule covers the job tool. Set `outbound_policy.read_only_from` for the same chat as well: it closes `hermes cron` in the chat's terminal, and `hermes send` and `hermes cron` for the jobs made there while they run, even if someone changes them from another chat later. An agent that can write files or change its settings there can still go around both.
 
 ## How it works
 

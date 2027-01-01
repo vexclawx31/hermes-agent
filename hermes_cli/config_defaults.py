@@ -1768,6 +1768,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # (messaging/clarify) stay denied in cron regardless.
         "allow_agent_scheduling": False,
         "reports_only_from": [],  # chats that may only schedule reports, e.g. ["canvas"] (cron/report_only.py)
+        "report_jobs_may_read": False,  # jobs made there may read channels the person named (needs a plugin that reads)
         # Pre-dispatch validation: before building any agent machinery, verify the provider API key
         # resolves (unless a fallback chain exists), attached skills are ready, and delivery
         # platforms are configured. Failure -> last_status=blocked_config, ONE alert, no LLM call.
