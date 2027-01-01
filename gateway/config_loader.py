@@ -156,14 +156,21 @@ def merge_platform_sections(yaml_cfg: dict, gateway_cfg: Any, gw_data: dict, *, 
     Top-level adapter keys (``gateway.api_server.port: 8642``) reach ``extra`` in
     ``PlatformConfig.from_dict``. *also* names platforms whose ``gateway.<platform>`` shorthand counts
     even while no adapter is registered (a platform that left core, read before its plugin loads).
+
+    Every spelling ``Platform()`` accepts (``TELEGRAM``, ``Telegram``, ``telegram-platform``) folds into
+    the canonical key. Alias-spelled blocks merge first (in the order above), canonical ones after, so a
+    value at a canonical path, where the managed scope pins it, wins over every other spelling.
     """
     platforms_data = _dict_slot(gw_data, "platforms")
 
-    def merge(source_platforms: Any) -> None:
+    def merge(source_platforms: Any, aliases: bool) -> None:
         if not isinstance(source_platforms, dict):
             return
-        for plat_name, plat_block in source_platforms.items():
+        for raw_name, plat_block in source_platforms.items():
             if not isinstance(plat_block, dict):
+                continue
+            plat_name = canonical_platform_key(raw_name)
+            if (plat_name != raw_name) != aliases:
                 continue
             existing = platforms_data.get(plat_name, {})
             existing = existing if isinstance(existing, dict) else {}
@@ -176,10 +183,12 @@ def merge_platform_sections(yaml_cfg: dict, gateway_cfg: Any, gw_data: dict, *, 
             platforms_data[plat_name] = merged
 
     nested_gateway = gateway_cfg if isinstance(gateway_cfg, dict) else {}
-    merge(nested_gateway.get("platforms"))
-    merge(yaml_cfg.get("platforms"))
-    merge({k: v for k, v in nested_gateway.items()
-           if k != "platforms" and isinstance(v, dict) and (k in also or _is_platform_name(k))})
+    sources = (nested_gateway.get("platforms"), yaml_cfg.get("platforms"),
+               {k: v for k, v in nested_gateway.items()
+                if k != "platforms" and isinstance(v, dict) and (k in also or _is_platform_name(k))})
+    for aliases in (True, False):
+        for source in sources:
+            merge(source, aliases)
     return platforms_data
 
 
@@ -189,6 +198,14 @@ def _is_platform_name(key: Any) -> bool:
     except (ValueError, AttributeError):
         return False
     return True
+
+
+def canonical_platform_key(key: Any) -> Any:
+    """``Platform(key).value`` for any spelling ``Platform()`` accepts; *key* unchanged otherwise."""
+    try:
+        return Platform(key).value
+    except (ValueError, AttributeError):
+        return key
 
 
 def platform_section(yaml_cfg: dict, name: str, gateway_platforms: Any) -> tuple:
